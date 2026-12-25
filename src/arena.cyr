@@ -310,6 +310,21 @@ fn store_dir_sync(dir): i64 {
     return r;
 }
 
+var g_store_syncs = 0;            # how often store_batch_sync synced (tests)
+
+# Make a batch of `written` files durable at once, when that is more than none
+# (the two index builds, whose files are written without fsync). sync(2) flushes
+# every filesystem of the machine and waits for it, so on a busy one it can take
+# seconds. Until 1.13.3 a build that had written nothing called it too, and `serve`
+# opens its listener only after the builds: the first start on a new store waited
+# for other programs' data. Returns 1 if it synced (counted in g_store_syncs).
+fn store_batch_sync(written): i64 {
+    if (written <= 0) { return 0; }
+    g_store_syncs = g_store_syncs + 1;
+    sys_sync();
+    return 1;
+}
+
 # Create `path` (in directory `dir`) holding buf[0..len) — EXCLUSIVELY and
 # CRASH-SAFELY: it is never replaced if it exists, and it is either absent or
 # whole, never partial. The caller holds a lock that serializes every writer in

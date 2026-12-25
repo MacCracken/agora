@@ -1,8 +1,8 @@
 # Getting Started
 
-> **Last Updated**: 2026-05-23 (0.9.1 doc-pass — covers the 0.9.0 surface)
+> **Last Updated**: 2026-12-24 (1.13.3)
 
-Build agora, run the tests, start the listener, browse anonymously, then come back authenticated to post. Linux x86_64 or aarch64 today; macOS / Windows pending `lib/net.cyr` backends.
+Build agora, run the tests, start the listener, browse anonymously, then come back authenticated to post. It runs on Linux (x86_64 or aarch64) and on AGNOS; there is no macOS or Windows build yet.
 
 For the *why* behind any decision below, follow the ADR links — this guide stays prescriptive.
 
@@ -18,7 +18,7 @@ For the *why* behind any decision below, follow the ADR links — this guide sta
 
   Confirm: `cyrius --version` matches the pin (a mismatch prints a drift warning).
 
-- **Linux x86_64 or aarch64**, or **AGNOS** (build with `cyrius build --agnos`, served under mirshi with `--net-listen-any`; shipping since 1.5.0 — note agnos always uses the poll serve model, having no `fork`). macOS and Windows follow as cyrius `lib/net.cyr` gains backends ([ADR 0001](../adr/0001-cross-platform-listener-decoupled-from-agnos.md)).
+- **Linux x86_64 or aarch64**, or **AGNOS** (build with `cyrius build --agnos`, served under mirshi with `--net-listen-any`; shipping since 1.5.0 — note that agora always uses the poll serve model there). There is no macOS or Windows build yet. The stdlib has sockets for both now ([ADR 0001](../adr/0001-cross-platform-listener-decoupled-from-agnos.md)); what each port still waits for is in the [roadmap](../development/roadmap.md), § Blocked.
 - **A telnet client.** `telnet`, `nc`, or `socat - TCP:host:port` all work; agora speaks RFC 854 + 1143 + 1073 + 1091 + 1184. Since 1.10.0 a client that speaks LINEMODE (GNU / BSD `telnet`) edits each line locally and sends it on Enter; a character-mode client (`nc`, most BBS clients) is echoed by the server, and Backspace / Delete correct the line there ([ADR 0029](../adr/0029-telnet-conformance.md)). Since 1.10.1 a client that reports its window size (NAWS — `telnet` does, from your terminal) gets door screens, post lists, posts and chat wrapped between words to fit, re-fitted when you resize; `nc` reports none and sees lines as written ([ADR 0030](../adr/0030-terminal-aware-output.md)).
 - **(Optional)** `openssl` ≥ 3.0 if you want to script telnet authentication — see [Authenticated telnet](#authenticated-telnet) below.
 
@@ -31,7 +31,7 @@ cd agora
 cyrius build src/main.cyr build/agora
 ```
 
-A clean build at 0.9.0 produces a **~378 KB** static ELF. For a DCE pass (NOPs out unreachable functions in place — same size today, real strip is a v1.x concern):
+The result is a static ELF. With `CYRIUS_DCE=1` the compiler drops the code and data that nothing reaches. On x86_64 and AGNOS that leaves about a third of the size, and the releases build those two that way; on aarch64 it saves little so far:
 
 ```sh
 CYRIUS_DCE=1 cyrius build src/main.cyr build/agora
@@ -57,7 +57,7 @@ Expect **0 failures** (the suite was 80 tests at 0.9.0 and has grown with every 
 ./build/agora serve 2323
 ```
 
-agora prints a few status lines and the listener parks on port 2323; each telnet client is greeted with the ANSI MOTD. agora serves with one of two models, chosen at startup ([ADR 0023](../adr/0023-dual-serve-model.md)). On Linux the default is **fork-per-connection** ([ADR 0007](../adr/0007-fork-per-accept-concurrency.md)) — open as many concurrent sessions as your kernel allows. Set `AGORA_SERVE=poll` for the single-process multiplex, which serves up to 64 sessions from one process and is the only model on AGNOS; any other value is refused (since 1.11.0 — `epoll` used to mean `poll` silently). **Ctrl-C (or `kill`) shuts either model down cleanly since 1.7.0** — sessions are told, drained and closed rather than cut off, and since 1.8.1 a player's in-game progress is saved on the way out (as it is on any disconnect). Since 1.11.0 fork-mode connection processes are told too, and end with their parent even if it crashes ([ADR 0031](../adr/0031-descent-session-state.md)).
+agora prints a few status lines and the listener parks on port 2323; each telnet client is greeted with the ANSI MOTD. agora serves with one of two models, chosen at startup ([ADR 0023](../adr/0023-dual-serve-model.md)). On Linux the default is **fork-per-connection** ([ADR 0007](../adr/0007-fork-per-accept-concurrency.md)) — one process per connection, up to 64 at once (since 1.8.1). Set `AGORA_SERVE=poll` for the single-process multiplex, which serves up to 64 sessions from one process and is the only model on AGNOS; any other value is refused (since 1.11.0 — `epoll` used to mean `poll` silently). **Ctrl-C (or `kill`) shuts either model down cleanly since 1.7.0** — sessions are told, drained and closed rather than cut off, and since 1.8.1 a player's in-game progress is saved on the way out (as it is on any disconnect). Since 1.11.0 fork-mode connection processes are told too, and end with their parent even if it crashes ([ADR 0031](../adr/0031-descent-session-state.md)).
 
 Storage defaults to `./agora-data/`. Override with `--store <path>`. Custom MOTD: `--motd <path>` (4 KB ceiling).
 Door pacing: `--door-days <n>` caps the game days a saved door run (Solo or Universe Smuggler's Ledger, Port
@@ -236,9 +236,9 @@ Each session sees its own banner, its own `g_session_*` slots, and its own bump-
 
 ## Where to go next
 
-- [`docs/development/roadmap.md`](../development/roadmap.md) — what's shipped, what's next, what's deferred.
+- [`docs/development/roadmap.md`](../development/roadmap.md) — what is planned, what is blocked, and what will not be done.
 - [`docs/development/state.md`](../development/state.md) — live state snapshot (version / size / in-flight slot / boot guide).
 - [`docs/examples/`](../examples/) — runnable smoke scripts for each major surface.
-- [`docs/adr/`](../adr/) — the architecture decision records (0001–0033) — the listener, storage and identity foundations, the door / universe / chat subsystems, the wager and decode primitives, the Descent gateway, the dual serve model and the allocator decisions.
+- [`docs/adr/`](../adr/) — the architecture decision records (0001–0036) — the listener, storage and identity foundations, the door / universe / chat subsystems, the wager and decode primitives, the Descent gateway, the dual serve model, the allocator decisions, the output gate, cross-board replies and raw boards.
 - [`CLAUDE.md`](../../CLAUDE.md) — durable agent / contributor process rules.
 - [`CHANGELOG.md`](../../CHANGELOG.md) — per-tag chronology.

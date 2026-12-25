@@ -76,40 +76,40 @@ fn nextb(): i64 {
 # --- invariant check, run after every fed byte -------------------------------
 # `ev` is telnet_feed's return. Exits the process on the first violation.
 fn check(ts, ev): i64 {
-    if (ev < EV_NONE) { syscall(60, 10); }
-    if (ev > EV_EL)   { syscall(60, 10); }
+    if (ev < EV_NONE) { sys_exit(10); }
+    if (ev > EV_EL)   { sys_exit(10); }
 
     var st = load64(ts + TS_STATE);
-    if (st < ST_DATA)   { syscall(60, 11); }
-    if (st > ST_SB_IAC) { syscall(60, 11); }
+    if (st < ST_DATA)   { sys_exit(11); }
+    if (st > ST_SB_IAC) { sys_exit(11); }
 
     var txl = load64(ts + TS_TX_LEN);
-    if (txl < 0) { syscall(60, 12); }
-    if (txl > load64(ts + TS_TX_CAP)) { syscall(60, 12); }
+    if (txl < 0) { sys_exit(12); }
+    if (txl > load64(ts + TS_TX_CAP)) { sys_exit(12); }
 
     var sbl = load64(ts + TS_SB_LEN);
-    if (sbl < 0) { syscall(60, 13); }
-    if (sbl > load64(ts + TS_SB_CAP)) { syscall(60, 13); }
+    if (sbl < 0) { sys_exit(13); }
+    if (sbl > load64(ts + TS_SB_CAP)) { sys_exit(13); }
 
     var tl = load64(ts + TS_TERM_TLEN);
-    if (tl < 0) { syscall(60, 14); }
-    if (tl > TERM_TYPE_CAP) { syscall(60, 14); }
+    if (tl < 0) { sys_exit(14); }
+    if (tl > TERM_TYPE_CAP) { sys_exit(14); }
 
     # A completed subnegotiation must carry at least the option byte. An EV_SB
     # with an empty buffer would mean telnet_handle_sb reads sb_buf[0] out of
     # bounds — the shape worth catching, not a cosmetic check.
     if (ev == EV_SB) {
-        if (sbl < 1) { syscall(60, 15); }
+        if (sbl < 1) { sys_exit(15); }
     }
 
     var cols = load64(ts + TS_TERM_COLS);
-    if (cols < 0)     { syscall(60, 16); }
-    if (cols > 65535) { syscall(60, 16); }
+    if (cols < 0)     { sys_exit(16); }
+    if (cols > 65535) { sys_exit(16); }
     var rows = load64(ts + TS_TERM_ROWS);
-    if (rows < 0)     { syscall(60, 16); }
-    if (rows > 65535) { syscall(60, 16); }
+    if (rows < 0)     { sys_exit(16); }
+    if (rows > 65535) { sys_exit(16); }
 
-    if ((load64(ts + TS_LM_MODE) & (~LM_MODE_DEFINED)) != 0) { syscall(60, 23); }
+    if ((load64(ts + TS_LM_MODE) & (~LM_MODE_DEFINED)) != 0) { sys_exit(23); }
     check_tx_frames(ts, 22);
     return 0;
 }
@@ -127,12 +127,12 @@ fn check_tx_frames(ts, code): i64 {
     while (i < len) {
         var b = load8(buf + i) & 0xFF;
         if (b != IAC) { i = i + 1; continue; }
-        if (i + 1 >= len) { syscall(60, code); }
+        if (i + 1 >= len) { sys_exit(code); }
         var c = load8(buf + i + 1) & 0xFF;
         if (insb == 1) {
             if (c == SE) { insb = 0; i = i + 2; continue; }
             if (c == IAC) { i = i + 2; continue; }
-            syscall(60, code);
+            sys_exit(code);
         }
         if (c == SB) { insb = 1; i = i + 2; continue; }
         var verb = 0;
@@ -141,13 +141,13 @@ fn check_tx_frames(ts, code): i64 {
         if (c == WILL) { verb = 1; }
         if (c == WONT) { verb = 1; }
         if (verb == 1) {
-            if (i + 2 >= len) { syscall(60, code); }
+            if (i + 2 >= len) { sys_exit(code); }
             i = i + 3;
             continue;
         }
         i = i + 2;
     }
-    if (insb == 1) { syscall(60, code); }
+    if (insb == 1) { sys_exit(code); }
     return 0;
 }
 
@@ -178,12 +178,12 @@ fn check_optq(ts): i64 {
     var i = 0;
     while (i < 256) {
         var u = opt_us(ts, i);
-        if (u > Q_YES) { syscall(60, 17); }
+        if (u > Q_YES) { sys_exit(17); }
         var h = opt_him(ts, i);
-        if (h > Q_YES) { syscall(60, 17); }
+        if (h > Q_YES) { sys_exit(17); }
         if (opt_tracked(i) == 0) {
-            if (u != Q_NO) { syscall(60, 17); }
-            if (h != Q_NO) { syscall(60, 17); }
+            if (u != Q_NO) { sys_exit(17); }
+            if (h != Q_NO) { sys_exit(17); }
         }
         i = i + 1;
     }
@@ -290,17 +290,17 @@ fn feed_seq(ts4, buf, len): i64 {
     var i = 0;
     while (i < len) {
         var ev4 = telnet_feed(ts4, load8(buf + i));
-        if (ev4 < EV_NONE) { syscall(60, 20); }
-        if (ev4 > EV_EL)   { syscall(60, 20); }
+        if (ev4 < EV_NONE) { sys_exit(20); }
+        if (ev4 > EV_EL)   { sys_exit(20); }
         var st4 = load64(ts4 + TS_STATE);
-        if (st4 < ST_DATA)   { syscall(60, 20); }
-        if (st4 > ST_SB_IAC) { syscall(60, 20); }
-        if (load64(ts4 + TS_SB_LEN)    > load64(ts4 + TS_SB_CAP)) { syscall(60, 20); }
-        if (load64(ts4 + TS_TX_LEN)    > load64(ts4 + TS_TX_CAP)) { syscall(60, 20); }
-        if (load64(ts4 + TS_TERM_TLEN) > TERM_TYPE_CAP)           { syscall(60, 20); }
+        if (st4 < ST_DATA)   { sys_exit(20); }
+        if (st4 > ST_SB_IAC) { sys_exit(20); }
+        if (load64(ts4 + TS_SB_LEN)    > load64(ts4 + TS_SB_CAP)) { sys_exit(20); }
+        if (load64(ts4 + TS_TX_LEN)    > load64(ts4 + TS_TX_CAP)) { sys_exit(20); }
+        if (load64(ts4 + TS_TERM_TLEN) > TERM_TYPE_CAP)           { sys_exit(20); }
         if (ev4 == EV_SB) {
             telnet_handle_sb(ts4);
-            if (load64(ts4 + TS_TERM_TLEN) > TERM_TYPE_CAP) { syscall(60, 20); }
+            if (load64(ts4 + TS_TERM_TLEN) > TERM_TYPE_CAP) { sys_exit(20); }
         }
         check_tx_frames(ts4, 20);
         telnet_tx_consume(ts4);
@@ -418,7 +418,7 @@ while (hm < 256) {
     telnet_tx_consume(tsh);
     agree_client_opts(tsh);
     feed_seq(tsh, seq, sh);
-    if ((load64(tsh + TS_LM_MODE) & (~LM_MODE_DEFINED)) != 0) { syscall(60, 23); }
+    if ((load64(tsh + TS_LM_MODE) & (~LM_MODE_DEFINED)) != 0) { sys_exit(23); }
     hm = hm + 1;
 }
 
@@ -439,27 +439,27 @@ var pbuf = alloc(64);
 fn check_obs(o, gb): i64 {
     var k = 0;
     while (k < 32) {
-        if ((load8(gb + k) & 0xFF) != 0xA5) { syscall(60, 24); }
-        if ((load8(o + TOB_SIZE + k) & 0xFF) != 0xA5) { syscall(60, 24); }
+        if ((load8(gb + k) & 0xFF) != 0xA5) { sys_exit(24); }
+        if ((load8(o + TOB_SIZE + k) & 0xFF) != 0xA5) { sys_exit(24); }
         k = k + 1;
     }
     var d = 0;
     while (d < 2) {
         var pst = load64(o + d * TOB_DIR_BYTES + TOB_P_ST);
-        if (pst < TOP_DATA) { syscall(60, 24); }
-        if (pst > TOP_SBI)  { syscall(60, 24); }
+        if (pst < TOP_DATA) { sys_exit(24); }
+        if (pst > TOP_SBI)  { sys_exit(24); }
         d = d + 1;
     }
     var j = 0;
     while (j < 256) {
-        if (((load8(o + TOB_OPTS + j) & 0xFF) & 0xC0) != 0) { syscall(60, 24); }
+        if (((load8(o + TOB_OPTS + j) & 0xFF) & 0xC0) != 0) { sys_exit(24); }
         j = j + 1;
     }
-    if (load64(o + TOB_COLS) < 0) { syscall(60, 24); }
-    if (load64(o + TOB_COLS) > 65535) { syscall(60, 24); }
-    if (load64(o + TOB_ROWS) < 0) { syscall(60, 24); }
-    if (load64(o + TOB_ROWS) > 65535) { syscall(60, 24); }
-    if ((load64(o + TOB_LM_MODE) & (~LM_MODE_DEFINED)) != 0) { syscall(60, 24); }
+    if (load64(o + TOB_COLS) < 0) { sys_exit(24); }
+    if (load64(o + TOB_COLS) > 65535) { sys_exit(24); }
+    if (load64(o + TOB_ROWS) < 0) { sys_exit(24); }
+    if (load64(o + TOB_ROWS) > 65535) { sys_exit(24); }
+    if ((load64(o + TOB_LM_MODE) & (~LM_MODE_DEFINED)) != 0) { sys_exit(24); }
     return 0;
 }
 
@@ -504,7 +504,7 @@ while (vr < 3000) {
     telnet_resync(tso, obs);
     check_tx_frames(tso, 25);
     check_optq(tso);
-    if ((load64(tso + TS_LM_MODE) & (~LM_MODE_DEFINED)) != 0) { syscall(60, 25); }
+    if ((load64(tso + TS_LM_MODE) & (~LM_MODE_DEFINED)) != 0) { sys_exit(25); }
     vr = vr + 1;
 }
 
@@ -517,10 +517,10 @@ telnet_feed(ts3, IAC);
 telnet_feed(ts3, SB);
 telnet_feed(ts3, OPT_NAWS);
 telnet_state_reset(ts3);
-if (load64(ts3 + TS_STATE)    != ST_DATA) { syscall(60, 21); }
-if (load64(ts3 + TS_SB_LEN)   != 0)       { syscall(60, 21); }
-if (load64(ts3 + TS_TX_LEN)   != 0)       { syscall(60, 21); }
-if (load64(ts3 + TS_TERM_TLEN) != 0)      { syscall(60, 21); }
+if (load64(ts3 + TS_STATE)    != ST_DATA) { sys_exit(21); }
+if (load64(ts3 + TS_SB_LEN)   != 0)       { sys_exit(21); }
+if (load64(ts3 + TS_TX_LEN)   != 0)       { sys_exit(21); }
+if (load64(ts3 + TS_TERM_TLEN) != 0)      { sys_exit(21); }
 check_optq(ts3);
 
 var om1 = "fuzz telnet_iac: Descent observer — 3,000 visits, ";
@@ -529,4 +529,4 @@ fmt_int(obytes);
 var om2 = " bytes in split pieces, resync replies whole\n";
 syscall(1, 1, om2, strlen(om2));
 println("fuzz telnet_iac: OK (6 passes, ~1.2M bytes + 656 LINEMODE frames + the observer; invariants held)");
-syscall(60, 0);
+sys_exit(0);

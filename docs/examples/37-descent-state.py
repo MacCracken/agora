@@ -3,9 +3,9 @@
 #
 # Why: 1.11.0 (roadmap § 1.11.0, ADR 0031) — a Descent visit is a session state,
 # the serve loops wait on readiness, the return resyncs the telnet options, and
-# fork children leave with their parent. A 1.10.1 build fails 11 of its 21 checks
-# (A, E, F, G, I); the rest (B, C, D, H) pin behaviour 1.10.1 already had, which
-# 1.11.0 rebuilt on the new session state:
+# fork children leave with their parent. A 1.10.1 build failed 11 of the 21 checks
+# there were then (A, E, F, G, I); the rest (B, C, D, H) pin behaviour 1.10.1
+# already had, which 1.11.0 rebuilt on the new session state. J came at 1.13.3:
 #
 #   A  poll: while one session is in the MUD, another is answered at once (it
 #      used to wait for the whole visit); likewise while one dials an endpoint
@@ -26,7 +26,11 @@
 #      its window width and its LINEMODE echo arrangement across a visit: `read`
 #      still wraps to 39 columns afterwards, and a half-typed line is visible —
 #      1.10.1 lost the width for the rest of the session and left LINEMODE
-#      clients typing blind.
+#      clients typing blind;
+#   J  both models: a key typed while a dial is pending costs nothing. It waits in
+#      the socket until the dial ends and is then read as BBS input. Through 1.13.2
+#      the server still waited for that socket, which it would not read, so the
+#      wait returned at once and it ran flat out until the 4 s deadline.
 #
 # Self-contained: its own store and keys under /tmp, its own servers, and a fake
 # MUD (a few lines of Python: a name prompt, a passphrase behind WILL ECHO, a
@@ -218,6 +222,48 @@ def login(s):
     return b"welcome, qix" in until(s, b"welcome, qix", 3.0)
 
 
+class Deaf:
+    """An endpoint that never answers: a listener whose queue is full, so a SYN is
+    dropped. (Until 1.13.3 this was TEST-NET-1, which a machine without a route to
+    it refuses at once: nothing pended there.)"""
+
+    def __init__(self):
+        self.lst = socket.socket()
+        self.lst.bind(("127.0.0.1", 0))
+        self.lst.listen(0)
+        self.port = self.lst.getsockname()[1]
+        self.filler = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+
+    def close(self):
+        self.filler.close()
+        self.lst.close()
+
+
+def busy(pid, secs):
+    """How busy `pid` is over `secs`: its running time over the time it had a CPU to
+    run on, so a process that spins reads 1.0 on a loaded machine too."""
+    def sched():
+        with open("/proc/%d/schedstat" % pid) as f:
+            v = f.read().split()
+        return int(v[0]) / 1e9, int(v[1]) / 1e9
+    r0, w0 = sched()
+    t0 = time.time()
+    time.sleep(secs)
+    r1, w1 = sched()
+    run = r1 - r0
+    return run / max(time.time() - t0 - (w1 - w0), run, 0.001)
+
+
+def pending_key(s, pid, model):
+    """J, on session `s` with its dial under way: type a key, watch `pid`."""
+    s.sendall(b"x")
+    share = busy(pid, 1.5)
+    early = drain(s, 0.1)
+    check(b"not answering" not in early and share < 0.25,
+          "%s J: a key typed during a pending dial: the server busy %.1f%% of 1.5 s (told by then: %s)"
+          % (model, share * 100, b"not answering" in early))
+
+
 def whoami_ms(s):
     drain(s, 0.2)            # a late answer to an earlier question must not count
     t = time.perf_counter()
@@ -261,17 +307,22 @@ def poll_checks(mud):
         check(echo.count(b"w") == 1, "poll C: echo resumed once after the MUD's echo dance (%r)" % echo[-20:])
         a.sendall(b"hoami\r\n")
         drain(a, 0.5)
-        # A blackholed endpoint (TEST-NET-1): the dial pends; nobody waits for it.
+        # An endpoint that never answers: the dial pends; nobody waits for it.
         time.sleep(0.2)
-        endpoint("192.0.2.1:4040")
+        deaf = Deaf()
+        endpoint(str(deaf.port))
         t0 = time.time()
         a.sendall(b"descent\r\n")
         time.sleep(0.3)
         ms = whoami_ms(b)
         check(ms < 300, "poll A: another session answered during a pending dial (%.0f ms)" % ms)
+        pending_key(a, p.pid, "poll")
         out = until(a, b"not answering", 6.0)
         el = time.time() - t0
         check(b"not answering" in out and el < 5.5, "poll A: the dialler told 'not answering' in %.1f s" % el)
+        check(b"x" in out.split(b"not answering")[-1] + until(a, b"x", 2.0),
+              "poll J: the key was kept, and echoed at the prompt after the dial")
+        deaf.close()
         a.close()
         b.close()
     finally:
@@ -372,6 +423,16 @@ def fork_checks(mud):
     a.sendall(b"quit\r\n")
     check(b"back at the agora" in until(a, b"back at the agora", 4.0), "fork H: back from the MUD")
     kid = max(children_of(p.pid) or [0])
+    drain(a, 0.5)
+    deaf = Deaf()
+    endpoint(str(deaf.port))
+    a.sendall(b"descent\r\n")
+    time.sleep(0.3)
+    pending_key(a, kid, "fork")
+    out = until(a, b"not answering", 6.0)
+    check(b"x" in out.split(b"not answering")[-1] + until(a, b"x", 2.0),
+          "fork J: the key was kept, and echoed at the prompt after the dial")
+    deaf.close()
     t0 = time.time()
     p.send_signal(signal.SIGTERM)
     rc = p.wait(10)

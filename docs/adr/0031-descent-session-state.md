@@ -1,6 +1,7 @@
 # 0031 — Descent as a session state, readiness-driven serve loops, and option resync on return
 
-> **Status**: Accepted
+> **Status**: Accepted — amended at 1.13.3: on agnos ≥ 1.57.18 the sweep waits on readiness and the Descent's
+> connect no longer blocks; on every target the client is not waited on during the connect (§ Amendment)
 > **Date**: 2026-10-13 — 1.11.0
 
 ## Context
@@ -125,6 +126,33 @@ watching the negotiation the proxy carried.**
 - The sigil identity hand-off (ADR 0017's deferred bite) is unaffected; the MUD still runs its own login.
 - Accept-rate limiting stays unscheduled: agnos still has neither `getpeername` nor a peer address from
   `sock_accept` (re-checked at 1.11.0), so ADR 0023's reasoning holds.
+
+## Amendment, 1.13.3 — agnos waits and dials like Linux
+
+Two of the statements above were about the agnos kernel of the time. agnos 1.57.17 and 1.57.18 changed both:
+
+- **The wait.** `epoll_wait` #21 waits, and can watch a TCP conn for writing. The agnos sweep waits for the same
+  list of sockets and the same timer as the `poll(2)` one ([ADR 0023](0023-dual-serve-model.md) § Decision, the
+  1.13.3 amendment).
+- **The dial.** `sock_connect` #47 with a deadline of 0 sends the SYN and returns. A visit starts in the
+  *connecting* phase there too, ends it when the conn is ready (`fd_wait_ready`, then `sock_peer` #106, which
+  answers -1 for a conn that was refused), and gives up after the same 4 s. With an endpoint that never answers,
+  another session's worst echo was 21 ms, where 1.13.2's blocking connect held it for 8,024 ms.
+
+On an older agnos kernel both stay as described above, and the 30 s redial cooldown bounds the blocking connect.
+
+**What a visit waits on, corrected for both models.** § Readiness lists every session socket for `POLLIN`, and the
+fork child's own socket. During the connect that was wrong: `descent_pump` returns before it reads the client, so one
+key typed then left a readable socket in the list, and the wait returned at once until the connect ended, up to 4 s.
+The client is now waited on only when the pump will read it: not while the connect is under way, and, as before, not
+while the MUD is owed bytes. What is typed meanwhile stays in the socket. `descent_events` holds the rule once, for
+the poll sweep and the fork child.
+
+The last Neutral point was out of date when it was written: agnos has had a peer address since 1.57.7
+(`sock_peer` #106, `sys_getpeername` in the stdlib). Accept-rate limiting stays with roadmap § 2.1.x for the other
+reason ADR 0023 gives, NAT. The first alternative below was turned down partly because agnos has no `fork`. It
+has had one since 1.56.54, but agora still always polls there, and a visit that is a state of its session needs no
+helper process on either target.
 
 ## Alternatives considered
 

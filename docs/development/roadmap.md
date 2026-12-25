@@ -1,11 +1,10 @@
 # agora — Roadmap
 
-> **Last Updated**: 2026-10-31 — 1.13.1 shipped its slot as planned (cross-board replies, ADR 0035; raw boards
-> for ANSI art, ADR 0036), and with it the 1.13.x arc, so that arc is gone. 1.13.2 took the next patch slot for
-> 1.12.4's agnos throughput follow-up (the sweep yields while output moves; the kernel's half filed with agnos).
-> 1.13.0 (the output gate, ADR 0034) and the patch cuts around it changed nothing planned. Rebuilt at 1.12.1 as the single, forward-only
-> plan: [`CHANGELOG.md`](../../CHANGELOG.md) is the record of what is done, and [`state.md`](state.md) says where
-> agora stands today. Next slot: **1.14.0**.
+> **Last Updated**: 2026-12-24 — 1.13.3 took the next patch slot for the cyrius 6.7.24 toolchain and what it and
+> agnos 1.57.18 unblocked: the agnos sweep waits on readiness, the Descent's connect no longer blocks there, and
+> the darshana and dead-literal rows are gone from § Blocked. It changed nothing planned. Rebuilt at 1.12.1 as the
+> single, forward-only plan: [`CHANGELOG.md`](../../CHANGELOG.md) is the record of what is done, and
+> [`state.md`](state.md) says where agora stands today. Next slot: **1.14.0**.
 >
 > **What this file is**: everything agora means to build, in order, from the next release to 2.0 and past it,
 > grouped into release arcs. **What it is not**: a history. When an item ships, delete its row (the CHANGELOG
@@ -188,7 +187,7 @@ the hash protects integrity.
 |---|---|---:|
 | **Threat-level node policy**: `[node] threat = "hobbyist" \| "journalist" \| "activist" \| "enterprise"` selects the inbound shape. One binary and one setting, overridable per field; `agora threat-level` prints the active policy. The levels are below this table. | Pillar 3 (SecureYeoman's vocabulary); phylax / kavach for sandboxing at the higher levels | large |
 | **An encrypted wire**: telnet carries handles, fingerprints and post text in the clear (the signature flow protects only the key). TLS, or a transport the threat level selects. | ADR 0006 § Negative ("Telnet has no TLS at M6") | large |
-| **Per-source admission at the edge**, where the platform can name the source (§ Blocked: agnos). | 0.7.0 audit M4; ADR 0023 | medium |
+| **Per-source admission at the edge**: rate-limit accepts by address (0.7.0 audit M4's untaken half). Both targets can name the source: agnos has had `sock_peer` #106 since 1.57.7, and the stdlib's `sys_getpeername` calls it there. Behind NAT a whole LAN shares one address, so it has to be the operator's choice, off by default. | 0.7.0 audit M4; ADR 0023 | medium |
 
 The threat levels:
 - **hobbyist**: open inbound, sensible rate limits.
@@ -240,10 +239,10 @@ SecureYeoman formalizing its threat-level vocabulary.
 | Item | Waiting on | Joins |
 |---|---|---|
 | **Sigil identity hand-off across the Descent link**: carry the session's identity into the MUD. Open questions from [ADR 0017](../adr/0017-descent-link-gateway.md) § Decision: token format, trust model, co-located vs remote. | Yeoman's Descent has no external-identity path (name + passphrase only) | 2.0.0 |
-| **macOS / Windows ports**, and `$HOME` keyfile resolution (`/proc/self/environ` today) | `lib/net.cyr` backends upstream (re-check what remains) | the next 1.x slot once unblocked |
-| **Tell a slow reader from a stalled one by delivered bytes** (fork mode): today a write with no send-buffer room for 60 s drops the client; the exact test is "did the client acknowledge anything in 60 s". | a `lib/net.cyr` primitive for unacknowledged bytes (`SIOCOUTQ` / `TCP_INFO`); found at 1.8.2 | the next 1.x slot once unblocked |
-| **Accept-loop rate limiting** per source (0.7.0 audit M4's untaken half). agnos, the target that always polls, has neither `getpeername` nor a peer address from `sock_accept`, so this would protect Linux only, and it misfires behind NAT. `MAX_SESS` and the network edge remain the operator's tools. | agnos `getpeername` and a stdlib `sock_accept_from`; ADR 0023 | 2.1.x |
-| **Binary strip / DCE-aware emit**: `CYRIUS_DCE=1` NOP-fills dead code but keeps its bytes, all `.bss`, and every string literal only dead code reads. Since cyrius 6.7.18 that last part is ~307 KB of Unicode tables in `build/agora`: bayan 1.11.1 includes `lib/unicode/`, and agora calls none of it (measured at 1.12.2). | the toolchain (cyrius issue 2026-10-29, "DCE keeps literals of dead code", filed by anuenue) | the next toolchain cut |
+| **Windows port.** The stdlib has the Windows sockets, file calls and environment now (`$HOME` is `getenv` on every target). Tried at 1.13.3 with cyrius 6.7.24: `cyrius build --win` stops at five errors, `O_NONBLOCK` in `store_open` and the signalfd flags. After those it still lacks `sys_signalfd` / `sys_sigprocmask` (a clean shutdown), `sys_fstat` / `sys_lstat` / `sys_sync` (the store), and a wait over many sockets: the raw poll(2) answers -38 there. There is no fork, so it would be poll only. | the calls named here, or an agora arm for each, and a Windows host to run it on | the next 1.x slot once unblocked |
+| **macOS port.** `cyrius build` has no macOS target, so it has to be built on a Mac; what is missing there has not been looked at. | a macOS host | the next 1.x slot once unblocked |
+| **Tell a slow reader from a stalled one by delivered bytes** (fork mode): today a write with no send-buffer room for 60 s drops the client; the exact test is "did the client acknowledge anything in 60 s". | a `lib/net.cyr` primitive for unacknowledged bytes (`SIOCOUTQ` / `TCP_INFO`); found at 1.8.2, still missing in cyrius 6.7.24 | the next 1.x slot once unblocked |
+| **A send window on agnos**: the kernel keeps one segment in flight per connection, so a reader gets one segment per round trip however fast the sweep is. Nothing in agora changes when it comes. | agnos (`docs/development/issues/archived/2026-10-31-tcp-send-keeps-one-segment-in-flight.md`, its fix 1) | none needed |
 
 ---
 
@@ -251,16 +250,17 @@ SecureYeoman formalizing its threat-level vocabulary.
 
 Recorded so nobody re-opens them by accident:
 
-- **Per-source session caps on agnos or behind NAT**: agnos has no `getpeername`, and on a NAT'd LAN every
-  client shares one address. Declined at 1.6.4; `MAX_SESS` remains the operator's bound (2.1.x revisits it only
-  where the platform can name the source).
+- **Per-source session caps by default**: on a NAT'd LAN every client shares one address. Declined at 1.6.4;
+  `MAX_SESS` remains the operator's bound (2.1.x revisits it as an operator's choice). The other reason given
+  then, that agnos cannot name a peer, has been gone since agnos 1.57.7.
 - **Absolute session lifetime caps**: they would disconnect legitimate long sessions (a QUEST run, an idle
   chat). Declined at 1.6.4.
 - **Rate-limiting option re-negotiation**: toggling WILL / WONT TERMINAL-TYPE or LINEMODE yields ~2× output,
   but it returns to the client's own socket over TCP (no reflection), and the 128 KB tx queue bounds it.
   Accepted at 1.8.1 (audit I1).
 - **Adopting darshana's `tty_open_signalfd`** for clean shutdown: its AGNOS arm blocks the signals, and under
-  mirshi a blocked signal is never delivered through a signalfd. Re-checked and declined at 1.8.0.
+  mirshi a blocked signal is never delivered through a signalfd. Re-checked and declined at 1.8.0; the same in
+  darshana 1.8.1.
 - **Rationing Practice door runs**: a Practice run ends with its session, so a ration would only make it
   impossible to finish. Decided at 1.12.0 ([ADR 0032](../adr/0032-daily-ration.md)).
 
@@ -270,7 +270,7 @@ Recorded so nobody re-opens them by accident:
 
 - [`state.md`](state.md) — where agora stands: version, sizes, test counts, the next-session boot guide.
 - [`CHANGELOG.md`](../../CHANGELOG.md) — everything that has shipped, per tag.
-- [`docs/adr/`](../adr/) — the architecture decisions (0001–0033); [`docs/audit/`](../audit/) — the audit
+- [`docs/adr/`](../adr/) — the architecture decisions; [`docs/audit/`](../audit/) — the audit
   ledger; [`docs/architecture/`](../architecture/) — non-obvious constraints.
 - [SecureYeoman](https://github.com/MacCracken/secureyeoman) (pillar 3's vocabulary) ·
   [sigil](https://github.com/MacCracken/sigil) (pillar 1) · [sandhi](https://github.com/MacCracken/sandhi)

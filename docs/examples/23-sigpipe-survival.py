@@ -7,7 +7,7 @@
 # cleanup. Under AGORA_SERVE=fork that killed one connection's child and the
 # server lived. Under the 1.6.0 poll multiplex ONE process serves all 64
 # sessions, so the same rude disconnect kills the whole server — and poll is the
-# only model on agnos, which has no fork. 1.6.2 sets SIG_IGN for SIGPIPE in
+# only model agora has on agnos. 1.6.2 sets SIG_IGN for SIGPIPE in
 # cmd_serve_on, so the write returns EPIPE instead; both write paths already
 # treat a failed write as "close this connection".
 #

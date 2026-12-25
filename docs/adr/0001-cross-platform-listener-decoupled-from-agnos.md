@@ -1,6 +1,6 @@
 # 0001 — Cross-platform telnet listener, decoupled from AGNOS kernel work
 
-> **Status**: Accepted
+> **Status**: Accepted — amended at 1.7.0 and 1.13.3 (§ Consequences)
 > **Date**: 2026-05-23
 
 ## Context
@@ -33,6 +33,13 @@ Out of scope:
 - AGNOS arrival is a non-event for agora — when `lib/net.cyr`'s agnos backend lands, the same binary serves telnet on agnos with no source change.
 
 > **Amendment (1.7.0).** The § Decision holds — the listener targets `lib/net.cyr`, not agnos syscalls — > but "no source change" did not survive contact. agnos shipped at 1.5.0 and the tree now carries dozens > of `#ifdef CYRIUS_TARGET_AGNOS` branches, two of them added by 1.7.0 alone: `session_drain` yields after > one send there because `SYS_SOCK_SEND` blocks and has no non-blocking peer, and `shutdown_signals_arm` > skips `sigprocmask` there because mirshi delivers `pending AND NOT blocked`. The portable-primitive > decision is what saved agora work; the *divergences that remain are semantic*, not API, and they are > exactly the ones a shared signature hides.
+
+> **Amendment (1.13.3).** `lib/net.cyr` has macOS and Windows arms now, so where this ADR has both platforms waiting
+> for them, it is out of date. Sockets were not all that was missing. With cyrius 6.7.24, `cyrius build --win` still
+> stops on names outside `lib/net.cyr`: `O_NONBLOCK`, the signalfd calls and their flags, and `sys_fstat`,
+> `sys_lstat` and `sys_sync`. A wait over many sockets is missing there too. A macOS build has not been tried. The
+> roadmap (§ Blocked) keeps the list. Per-platform support comes from the stdlib as a whole, then, and not from
+> `lib/net.cyr` alone.
 
 **Negative**:
 - Until cyrius `lib/net.cyr` gains macOS / Windows backends, "cross-platform" means Linux x86_64 + aarch64 in practice. Other platforms wait on cyrius.

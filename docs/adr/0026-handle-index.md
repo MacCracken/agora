@@ -38,7 +38,9 @@ handle.**
 - **Build** (`account_index_ensure`, under `.users/.lock`): a store that predates the index gets it on
   the first `serve` or `register` after the upgrade — one claim per user in scan order, so the first
   directory listing a duplicated handle keeps it, exactly as the scan answered — then one `sync()`, then
-  `.complete`. `serve` runs it in a short-lived child process so the server's own heap is untouched.
+  `.complete`. (Since 1.13.3 the `sync()` is skipped when no user has a handle: it waits for every filesystem of
+  the machine, and a new store has nothing to make durable.) `serve` runs it in a short-lived child process so
+  the server's own heap is untouched.
 - **Maintenance** (`account_register`, under the same lock): claim the new handle **before** writing the
   user's files and release the old one **after**. A crash in between leaves a stale claim, which a lookup
   detects and does not trust; it never leaves a missing claim, which a complete index would trust.

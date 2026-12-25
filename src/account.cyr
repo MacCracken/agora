@@ -701,6 +701,7 @@ fn account_index_ensure(store): i64 {
     if (store_ensure(&dir) != 0) { return 0 - 1; }
     var n = store_dir_scan(&users);
     var ok = 1;
+    var held = 0;                 # users with a handle: each has a claim, now or from a build that died
     var hb[40];
     var cur[24];
     var i = 0;
@@ -709,6 +710,7 @@ fn account_index_ensure(store): i64 {
         if (strlen(entry) == ACCOUNT_FP_HEX_BYTES) {
             if (fp16_valid(entry) == 1) {
                 if (account_lookup_handle(store, entry, &hb, ACCOUNT_HANDLE_BUF) > 0) {
+                    held = held + 1;
                     # Unclaimed (or left broken by a crashed build): claim it.
                     # A valid claim stays — the first user listed keeps a handle.
                     if (account_claim_read(store, &hb, &cur) != 1) {
@@ -722,7 +724,7 @@ fn account_index_ensure(store): i64 {
     if (ok == 0) { return 0 - 1; }
     # The claims were written without fsync; make them all durable at once, then
     # the marker that vouches for them (store_publish's `durable`).
-    sys_sync();
+    store_batch_sync(held);
     if (store_publish(&dir, &mk, "complete\n", 9, 1) != 0) {
         if (store_name_exists(&mk) == 0) { return 0 - 1; }
     }

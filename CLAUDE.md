@@ -18,7 +18,7 @@
 
 ## Goal
 
-Own the **public-assembly surface** of an AGNOS deployment: a multi-user, telnet-served bulletin board where citizens of a LAN gather to post, read, share files, and argue. Cross-platform from M1 — Linux today via cyrius `lib/net.cyr`, AGNOS / macOS / Windows follow as the stdlib grows backends. Companion to the separate MUD userland (same telnet substrate, different application semantics).
+Own the **public-assembly surface** of an AGNOS deployment: a multi-user, telnet-served bulletin board where citizens of a LAN gather to post, read, share files, and argue. Cross-platform from M1 through the cyrius stdlib: it runs on Linux and AGNOS; what the macOS and Windows ports wait for is in `docs/development/roadmap.md` § Blocked. Companion to the separate MUD userland (same telnet substrate, different application semantics).
 
 ## Current State
 
@@ -53,7 +53,7 @@ cyrius audit                                  # fmt + lint + docs + tests + benc
 ## Key Principles
 
 - **The wire is the contract** — RFC 854 and RFC 1184 are authoritative. Any deviation is a bug, not a feature. Cite section + line in code comments where behavior is subtle.
-- **Cross-platform from M1** — the listener uses `lib/net.cyr` socket primitives, not raw syscalls. New platform support is a `lib/net.cyr` task, not an agora task.
+- **Cross-platform from M1** — the listener uses `lib/net.cyr` socket primitives, not raw syscalls. A call a platform lacks (sockets, signals, files) belongs in the cyrius stdlib, not here. What a target does differently behind the same call gets an `#ifdef` arm here ([ADR 0001](docs/adr/0001-cross-platform-listener-decoupled-from-agnos.md) and its amendments).
 - **Pure parsing is testable; socket I/O is wired** — keep the IAC/LINEMODE state machines side-effect-free so `tests/agora.tcyr` can exercise them without binding a port. (The serve layer itself is unit-tested over a socketpair in `tests/serve.tcyr` since 1.8.2.)
 - **Posts are durable artifacts** — once written, a post is immutable from the protocol's perspective; there is no edit path today, and if one is added, edits become new revisions rather than in-place rewrites. Since 1.9.0 a post is published crash-safely — temp, fsync, `link(2)` into its id, directory fsync — so it is either absent or whole, and the id claim stays exclusive ([ADR 0025](docs/adr/0025-store-io-regular-files-and-publish.md), amending [ADR 0002](docs/adr/0002-one-file-per-post-storage.md)).
 - **Admission control, not identity** — sigil gives us auth (M6); we are not a federated-identity system.
@@ -156,20 +156,21 @@ Severity levels: **CRITICAL** (remote / privilege escalation), **HIGH** (moderat
 - All struct fields are 8 bytes (`i64`), accessed via `load64` / `store64` with offset
 - Heap allocation via `fl_alloc()` / `fl_free()` (freelist) for data with individual lifetimes
 - Bump allocation via `alloc()` for long-lived data (vec, str internals)
-- Enum values for constants — don't consume `gvar_toks` slots (4,096 initialized globals limit)
+- Enum values for constants. (The 4,096 initialized-globals limit that used to be the reason is gone since cyrius 6.6.9)
 - Counting rule (**widened by cyrius 6.4.74**): a top-level `var NAME = ...;` consumes an initialized-globals slot only when its initializer needs *runtime* evaluation — a call, or an identifier reference. Anything the constant folder can prove constant takes the static-init fast path and costs nothing: bare integer literals (`var x = 42;`), enum members, and — since 6.4.74's `_CF_TRY` folder — **foldable integer expressions** (`var x = 512 * 2;`, `var y = 1 << 4;`, `var z = (0 - 61);`). The folder is conservative and fail-safe: anything it cannot prove falls back to a deferred runtime store. Its precedence is **not C's** — `& | ^` sit in the `+ -` tier, left-associative, so `1 | 2 + 1` is `(1|2)+1`. See the cyrius guide's **Global Initializers** section (`docs/guides/cyrius-guide.md` in the cyrius repo)
 - Heap-allocate large buffers — `var buf[256000]` bloats the binary by 256KB
-- `break` in while loops with `var` declarations is unreliable — use flag + `continue`
-- No negative literals — write `(0 - N)` not `-N`
-- No mixed `&&` / `||` in one expression — nest `if` blocks instead
-- `match` is reserved — don't use as a variable name
-- `return;` without value is invalid — always `return 0;`
-- All `var` declarations are function-scoped — no block scoping
+- Four of this tree's habits come from limits older compilers had. Checked at cyrius 6.7.24, the language accepts the other form of each; the tree keeps to one form, so new code follows it:
+  - leave a while loop with flag + `continue`, not `break` (it was unreliable in a body that declares `var`)
+  - write `(0 - N)`, not `-N`
+  - nest `if` blocks, don't mix `&&` and `||` in one expression (`&&` binds tighter)
+  - write `return 0;`, not `return;`
+- `match` is reserved — don't use as a variable name. So are `trait`, `const`, `true`, `false`, `do` and `dyn` (cyrius 6.7.x)
+- A `var` lives to the end of the block that declares it. One needed after the block is declared before it
 
 ## CI / Release
 
 - **Toolchain pin**: `cyrius = "X.Y.Z"` field in `cyrius.cyml [package]`. No separate `.cyrius-toolchain` file.
-- **Dead code elimination**: every `cyrius build` in CI and release runs with `CYRIUS_DCE=1`. Binary size is a release metric — track it in `state.md`.
+- **Dead code elimination**: CI's x86_64 build and the release's x86_64 and agnos builds run with `CYRIUS_DCE=1`; the aarch64 builds run without it (cyrius does not compact its code yet). Binary size is a release metric — track it in `state.md`.
 - **Tag filter**: release workflow triggers on `tags: ['[0-9]*']` — semver-only.
 - **Version**: `VERSION` is the only file a release bumps. `cyrius.cyml` reads it (`${file:VERSION}`) and the binary's banner / `--version` / MOTD read `CYRIUS_PKG_VERSION`, which `cyrius build` derives from the manifest (1.8.2 — they were three hand-edited literals).
 - **Version-sync gate**: `scripts/check-version-sync.sh` runs on every CI push, and with `--tag` in the release workflow before anything is published: VERSION, cyrius.cyml, the built binary, the CHANGELOG header and `state.md`'s Released row must agree, and `roadmap.md` must name a next slot after VERSION and carry no section for it (since 1.12.1 the roadmap is forward-only: a shipped slot's section is deleted, and the CHANGELOG is the history).

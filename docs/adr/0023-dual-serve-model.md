@@ -3,7 +3,8 @@
 > **Status**: Accepted — **amended by [ADR 0031](0031-descent-session-state.md) (1.11.0)**; the agnos drain
 > amended at 1.12.3 (§ Decision, the sweep: a no-wait send on agnos ≥ 1.57.13) and measured on agnos at 1.12.4,
 > when the Descent's write to the MUD stopped waiting too; at 1.13.0 the drain sends only up to the output gate's
-> hold ([ADR 0034](0034-output-gate.md)); at 1.13.2 the agnos sweep yields instead of sleeping while output moves
+> hold ([ADR 0034](0034-output-gate.md)); at 1.13.2 the agnos sweep yields instead of sleeping while output moves; at
+> 1.13.3 it waits on readiness, on agnos ≥ 1.57.18
 > **Date**: 2026-07-26 (recorded retroactively — the decision shipped at 1.5.0 / 1.6.0)
 > **Amends**: [ADR 0007](0007-fork-per-accept-concurrency.md) — see § Relationship to ADR 0007.
 
@@ -102,7 +103,7 @@ The poll model is built from four pieces:
   >   *(Corrected at 1.13.0, from the kernel source: the resends are answered. agora's close turns the conn
   >   into a held FIN slot, which the persist cap does not cover, so the kernel gives up on it after five
   >   resends, about 47 s; it then drops every later segment from the peer without the RST RFC 9293
-  >   § 3.10.7.1 requires. Filed as agnos issue 2026-10-31.)*
+  >   § 3.10.7.1 requires. Filed as agnos issue 2026-10-31, and repaired in agnos 1.57.17.)*
   >
   > **1.13.2 amendment — the sweep yields while output is moving (agnos).** The 1.12.4 limitation had two
   > halves. One was agora's: the sweep slept `POLL_MS` (about 30 ms with the tick) even while a drain was
@@ -123,6 +124,27 @@ The poll model is built from four pieces:
   > - **Not taken: a short ceiling on #109 for a moving session.** An in-kernel wait of a few ms for the ACK
   >   would recover most of the rest, at the cost of holding the sweep that long per moving session per sweep.
   >   That is the trade 1.12.3 removed, and it would grow with the number of readers.
+  >
+  > **1.13.3 amendment — the agnos sweep waits on readiness.** agnos 1.57.17 answered the second half of what
+  > 1.13.2 filed (the agnos issue is archived): `epoll_wait` #21 waits up to the timeout it is given,
+  > `epoll_ctl` #20 has a SET, and a TCP conn is ready for writing when no segment of it is waiting for its ACK.
+  > `serve_poll_fds` now builds one list for both targets, the listener, the shutdown signalfd, and every session
+  > and MUD socket with the events that session can use, plus the time to the next timer. Linux hands it to
+  > `poll(2)`; agnos (`agnos_poll_wait`) sets it on one epoll instance and waits. The sweep no longer sleeps
+  > `POLL_MS` or yields there, and it still never waits in a send.
+  > - **Which kernel.** `sys_power_source` #114 came with agnos 1.57.18 and answers -1 before it. The SET itself
+  >   cannot be asked: a kernel before 1.57.17 answers it with 0 and watches nothing (measured on 1.57.16), and
+  >   the wait then sleeps through every key. On an older kernel the 1.13.2 sweep stays as it was.
+  > - **The watches are replaced at every wait**, as Linux's `pollfd` array is rebuilt. A conn id the kernel has
+  >   given to another session, or a socket the sweep should not read now, leaves nothing behind.
+  > - **Measured** (BENCHMARKS.md § agnos — 1.13.3): under KVM a key's echo takes
+  >   0.58 ms where 1.13.2 took 14.2, and a 61 KB `read 1` runs at 1,644 KB/s where it ran at 979 (medians of 300
+  >   alternating pairs, one guest per build).
+  > - **`fork` is no longer the reason to poll there.** § Context says agnos has none; it got one after this ADR
+  >   was written (`fork` #96, 1.56.54). Poll stays the only model agora has on agnos. The fork path has never been
+  >   built for it.
+  > - **Still the kernel's**: one segment in flight per connection. A send window is the first half of the 1.13.2
+  >   filing, and agnos has not built it.
   >
   > **Capacity note (audit I13):** agnos' stdlib socket table holds 8 sockets, so the real ceiling there
   > is ~8 sessions (a Descent visit uses one more), not `MAX_SESS` = 64.
@@ -162,7 +184,8 @@ to line dispatch, or to the arena reset, or to a send-failure path, applies to b
      the first has a peer on agnos ≥ 1.57.13 (#109 with no wait; see the sweep's amendment above),
      and what is left of it is the bounded make-room wait. The Descent's write to the MUD, which went
      through the stdlib's 30 s `sys_write` route on agnos, sends without waiting since 1.12.4; its
-     connect still blocks there (`sock_connect` #47, ~8 s, bounded by the redial cooldown). The second went at 1.11.0
+     connect blocked there until 1.13.3 (`sock_connect` #47, ~8 s, bounded by the redial cooldown; it still does
+     on agnos before 1.57.18). The second went at 1.11.0
      ([ADR 0031](0031-descent-session-state.md): the Descent is a session state now).
   3. **A crash cost one connection.** Under poll it costs all 64.
 - **Accepted risk, recorded at 1.9.2 — a slow-but-real typist holds a slot.** Every model caps
@@ -181,6 +204,9 @@ to line dispatch, or to the arena reset, or to a send-failure path, applies to b
   sustained, visible effort against a LAN BBS, not a drive-by. The operator's tools are `MAX_SESS` and
   the network edge (rate-limiting or filtering by address is a firewall's job). Revisit if agnos gains
   `getpeername` (a per-source cap becomes possible on both targets) or a deployment reports it.
+  *(1.13.3: agnos has had it since 1.57.7, `sock_peer` #106, and the stdlib's `sys_getpeername` calls it there,
+  so the first reason is gone. The second, NAT, stands, and no deployment has reported the attack. A per-source
+  cap stays planned with the node policy, roadmap § 2.1.x.)*
 ### Clean shutdown (added 1.7.0)
 
 Neither model could exit. Both loops declared `var stop = 0;` and looped `while (stop == 0)` with
@@ -226,14 +252,15 @@ Two things this cost, both worth recording because neither is obvious:
 
 [ADR 0031](0031-descent-session-state.md) changes how both models wait. The poll loop no longer sleeps 20 ms per
 sweep: on Linux it waits in one `poll(2)` over the listener, the shutdown signalfd and every session and MUD socket,
-with a timeout of the next timer due (agnos, which has no `poll`, keeps the paced sweep). Sequential accepts went
+with a timeout of the next timer due (agnos, which had no such wait, kept the paced sweep until 1.13.3). Sequential accepts went
 from 50/s to ~8,400/s, and the 0–20 ms added to every command is gone. `AGORA_SERVE` now accepts `fork` and `poll`
 only: `epoll`, silently an alias of `poll` until 1.11.0, is refused with exit 2, as is any other value. A fork
 child waits in `poll(2)` on its socket and a signalfd of its own, so SIGTERM ends it cleanly (goodbye, door
 checkpoint), and `PR_SET_PDEATHSIG` ends it if the parent dies; the parent signals its children at a clean
-shutdown instead of leaving them to finish as orphans. The per-source cap weighed above was re-checked at 1.11.0:
-agnos still has neither `getpeername` nor a peer address from `sock_accept`, so the reasoning stands (roadmap
-§ Unscheduled).
+shutdown instead of leaving them to finish as orphans. The per-source cap weighed above was re-checked at 1.11.0,
+and this section said that agnos still had neither `getpeername` nor a peer address from `sock_accept`. That was
+already out of date (agnos 1.57.7, wrapped since cyrius 6.6.7); see the note above. Since 1.13.3 agnos waits on
+the same list of sockets, with its own `epoll_wait` (§ Decision, the 1.13.3 amendment).
 
 ## Relationship to ADR 0007
 

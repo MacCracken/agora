@@ -40,7 +40,7 @@ enum DescentConst {
     DESCENT_CFG_CAP    = 128;        # max bytes read from <store>/.descent
     DESCENT_PATH_CAP   = 512;        # <store>/.descent path buffer (cf PATH_MAX_BYTES)
     DESCENT_PROXY_BUF  = 4096;       # one read in either direction
-    DESCENT_CONNECT_MS = 4000;       # connect deadline (Linux: polled; agnos: the kernel's own ~8 s)
+    DESCENT_CONNECT_MS = 4000;       # connect deadline (agnos before 1.57.18: the kernel's own ~8 s)
     DESCENT_IDLE_MS    = 1800000;    # 30 min pure-silence bound (slowloris)
     DESCENT_DEC_MAX    = 16777216;   # overflow guard for the decimal parser
     # poll(2) revents bits (Linux, cross-arch identical): POLLOUT reports a
@@ -61,9 +61,9 @@ enum DescentConst {
 # 1.8.1 (audit P8) — wall-clock (ms) before which `descent` does not redial
 # after a failed connect. Under poll each attempt blocked the WHOLE sweep for up
 # to DESCENT_CONNECT_MS (4 s; ~8 s on agnos), so a dead or blackholed endpoint
-# let one logged-in user stall every session 4 s per line. Process-wide. Since
-# 1.11.0 a Linux connect no longer blocks at all; on agnos it still does (the
-# kernel's connect is blocking), so the cooldown stays.
+# let one logged-in user stall every session 4 s per line. Process-wide. A
+# connect no longer blocks on Linux (1.11.0) or on agnos 1.57.18 and later
+# (1.13.3); on an older agnos kernel it still does, so the cooldown stays.
 var g_descent_down_until = 0;
 
 # Parse a non-negative decimal in buf[s, e). Returns the value, or (0-1)
@@ -206,14 +206,28 @@ fn descent_endpoint(store, ap, pp): i64 {
 # Linux: a non-blocking socket and the stdlib's `sock_connect`, which reports
 # EINPROGRESS (as an Err) for a connect still in flight — no raw socket syscall.
 # Until 1.11.0 this was `net_connect_nb`, which polls for up to 4 s INSIDE the
-# call, i.e. inside the poll server's sweep. agnos has no non-blocking connect
-# (`sock_connect` #47 polls for the SYN-ACK in the kernel, ~8 s), so it keeps
-# the bounded blocking call; the redial cooldown bounds how often it can happen.
+# call, i.e. inside the poll server's sweep.
+#
+# agnos (1.13.3): `sock_connect` #47 with a deadline of 0 sends the SYN and answers
+# the conn id at once (agnos 1.57.18). The stdlib has no portable name for "start,
+# do not wait", so the id is bound to the socket here with the call its own
+# `net_connect_nb` uses. An older kernel has no such form: it keeps
+# `net_connect_nb`, whose #47 waits for the SYN-ACK in the kernel, ~8 s, and the
+# redial cooldown bounds how often that can happen. `sys_power_source` #114 came
+# with the same kernel and answers -1 on an older one, which is how the stdlib
+# tells them apart too.
 fn descent_dial(addr, port, statep): i64 {
     var st, sv = tcp_socket();
     if (is_ok(st) == 0) { return 0 - 1; }
     var mfd = result_unwrap(st, sv);
     #ifdef CYRIUS_TARGET_AGNOS
+    if (sys_power_source() >= 0) {
+        var conn = sys_sock_connect_dl(_agnos_bswap32(addr), port, 0, 0);
+        if (conn < 0) { sock_close(mfd); return 0 - 1; }
+        _agnos_sock_bind(mfd, conn);
+        store64(statep, DESC_CONNECTING);
+        return mfd;
+    }
     if (net_connect_nb(mfd, addr, port, DESCENT_CONNECT_MS) != 0) { sock_close(mfd); return 0 - 1; }
     store64(statep, DESC_PROXY);
     return mfd;
@@ -231,10 +245,18 @@ fn descent_dial(addr, port, statep): i64 {
 # Has the connect started by descent_dial finished? 1 = connected, 0 = in progress,
 # -1 = failed (refused, unreachable, reset). A zero-timeout poll(2) for
 # POLLOUT: a finished connect makes the socket writable, and a failed one also
-# raises POLLERR / POLLHUP. Raw `syscall(7, …)` as in the poll serve loop (no
-# stdlib wrapper; Linux / macOS only). agnos connects in descent_dial.
+# raises POLLERR / POLLHUP. Raw `syscall(7, …)` as in the poll serve loop (Linux /
+# macOS only): the stdlib's `fd_wait_ready` answers 1 for both.
+#
+# agnos (1.13.3) has only `fd_wait_ready`, so a second question tells them apart: a
+# conn that was refused or given up is CLOSED, and `sock_peer` #106 answers -1 for
+# one, where a conn that connected still has its peer.
 fn descent_connect_check(mfd): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
+    var r = fd_wait_ready(mfd, 1, 0);
+    if (r == 0) { return 0; }
+    if (r < 0) { return 0 - 1; }
+    if (sys_sock_peer(_agnos_fd_conn(mfd)) < 0) { return 0 - 1; }
     return 1;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS

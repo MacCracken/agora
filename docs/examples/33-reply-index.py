@@ -51,7 +51,11 @@ def start(mode):
                          env=dict(os.environ, AGORA_SERVE=mode),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
-    for _ in range(50):
+    # A start on a store whose reply index was deleted builds it before it listens,
+    # and that ends in a sync(2), which waits for the whole machine's disks (1.13.3:
+    # this gave up after 5 s, and a busy host needed longer).
+    end = time.time() + 60
+    while time.time() < end and p.poll() is None:
         try:
             socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
             time.sleep(0.2)

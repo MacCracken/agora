@@ -4,6 +4,122 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.13.3] — 2026-12-24 (cyrius 6.7.24; on agnos the sweep waits for readiness)
+
+The toolchain moves from cyrius 6.7.18 to 6.7.24 and darshana from 1.7.0 to 1.8.1. With them, agora takes the two
+agnos calls it had asked for (agnos 1.57.17 and 1.57.18). The poll sweep there sleeps until a socket is ready, and a
+Descent endpoint that never answers no longer holds every session. On every target, the first start on a new store
+no longer waits for the machine's disks. No command, file format or text on the wire changes.
+
+**293** tests (267 module, with `t268` new, + 26 serve-layer, with `s25` and `s26` new). `build/agora` 583,856 B (was
+1,231,344), `--agnos` 587,728 B (was 1,223,872), `--aarch64` 2,130,944 B (was 2,943,280).
+
+### Changed
+
+- **Toolchain: cyrius 6.7.24, darshana 1.8.1.**
+  - **The binaries are less than half the size** (x86_64 and agnos; aarch64 is 28% smaller). The stdlib's bayan, now
+    1.11.7, no longer brings the Unicode tables with it, ~307 KB that nothing here read. And since cyrius 6.7.21
+    `CYRIUS_DCE=1` also drops the globals and literals that only dead code reads. On x86_64 the data segment goes from
+    583,824 to 87,816 B and the code from 643,912 to 492,072 B.
+  - **The parser and the word wrap are faster**: the medians of the nine benchmarks are 0.50 to 0.83 of 1.13.2's, in
+    alternating runs. The server operations measured are as fast or up to 20% faster (BENCHMARKS.md § Toolchain —
+    1.13.3).
+  - **darshana's sanitizer**, which every stored text goes through on its way out, takes plain ASCII eight bytes at a
+    time. The bytes it writes are the same.
+  - The roadmap's note that an agnos build with darshana 1.8 warns `undefined function 'sys_chan_winsz'` is settled:
+    that call is in the stdlib since cyrius 6.7.22, and the agnos build has no warning.
+- **agnos: the sweep waits on readiness** (`agnos_poll_wait`, `serve_poll_fds`, `src/main.cyr`; needs agnos 1.57.18).
+  - Until now it slept 20 ms or more between passes, or yielded while output was moving (1.13.2). Now it sleeps in
+    `epoll_wait` until a socket it can use is ready or the next timer is due, as the Linux sweep has done in `poll(2)`
+    since 1.11.0. Both targets wait for the same list.
+  - **Measured on agnos 1.58.2 in QEMU, KVM** (BENCHMARKS.md § agnos — 1.13.3): a key's echo takes 0.58 ms where
+    1.13.2 took 14.2, and a 61 KB `read` runs at 1,644 KB/s where it ran at 979 (medians of 300 alternating pairs, one
+    guest per build).
+  - On an older agnos the sweep is the one of 1.13.2.
+- The CI and release workflows download the cyrius installer to a file, with retries, and then run it. A download that
+  is cut off no longer runs as half a script.
+- The fuzz harnesses and benchmarks exit through `sys_exit` instead of Linux's number 60.
+
+### Fixed
+
+- **agnos: a Descent endpoint that did not answer held every session** (`descent_dial`, `descent_connect_check`,
+  `src/descent.cyr`; needs agnos 1.57.18). The connect waited for the SYN-ACK inside the sweep, for up to ~8 s. Now it
+  only starts there, and the sweep goes on, as on Linux. A bystander's worst echo while another client dials an
+  endpoint that never answers: **8.0 s before, 21 ms now**.
+- **One key typed while a Descent connect was pending kept a CPU busy until the connect ended** (`descent_events`,
+  `src/main.cyr`; since 1.11.0). Both serve models waited for the client's socket during the connect, but do not read
+  it until the connect is over, so the wait returned at once, over and over, for up to the 4 s deadline. On Linux, with
+  an endpoint that never answers, the 1.13.2 server was busy 97–98% of the time after that key under poll and 99%
+  under fork (two runs each), and is at 0.0% now. The key is still read when the connect ends. The rule for what a
+  visit waits on had a copy in each model; there is one now.
+- **The first start on a new store waited for the whole machine's disks** (`store_batch_sync`, `src/arena.cyr`). The
+  handle and reply index builds, which run before the listener opens, ended in `sync(2)` even when they had written
+  nothing. With 1 GB of another program's data just written, an empty store took 2.6–3.4 s to answer its first
+  connection (four starts), and takes 3–9 ms now (four starts). A build that did write something still syncs.
+- **Three smokes called a right server wrong on a busy machine.**
+  - Smoke 19 took whatever came within 0.6 s as the answer, and its six foundings queue behind one lock, each with an
+    fsync. It now waits for the answer itself. With 0.3 s added to each hold of that lock, the old script fails and
+    this one passes. It is no stricter about the lock than it was. With the lock taken out, both versions fail only
+    under fork, and only in some runs: the new one in 6 of 36, the old one in 4 of 36. Under poll, where one process
+    serves everyone, each passed 12 of 12. The smoke that shows a missing lock is 08, which failed 12 of 12 runs; the
+    header of smoke 19 now says so.
+  - Smokes 33 and 41 delete the reply index and start the server again. That start builds the index and ends in a
+    `sync(2)`, and they gave up after 5 and 12 s. They now wait up to 60. With 14 s added to that sync, the old scripts
+    fail and these pass.
+- **Statements in the documentation that were no longer true:**
+  - agnos has had a peer address since 1.57.7. The roadmap and ADRs 0023 and 0031 said it had none, and gave that as
+    a reason not to limit connections per source. The other reason, NAT, stands.
+  - agnos has had `fork` since 1.56.54. Poll is still the only model agora has there; the comments and the guide no
+    longer give the missing call as the reason.
+  - The guide, CLAUDE.md and ADR 0001 had the macOS and Windows ports waiting for sockets in the stdlib. It has them
+    for both now. What a Windows build still lacks is in the roadmap (§ Blocked); a macOS build has not been tried.
+  - The guide said that a build with `CYRIUS_DCE=1` is as large as one without. On x86_64 it is 583,856 B against
+    1,733,640. It also said that fork mode has no limit on connections; that has been 64 since 1.8.1. CLAUDE.md said
+    that every build in CI and the release runs with `CYRIUS_DCE=1`; the aarch64 ones do not.
+  - README no longer names a release or counts smokes: it said 1.8.1. SECURITY.md counts five audits, not three, and
+    names the second fuzz harness. CONTRIBUTING.md had two steps numbered 5.
+  - CLAUDE.md's language notes: a negative literal, `&&` beside `||`, a bare `return;` and `break` in a loop that
+    declares variables are all accepted by the compiler, a `var` ends with its block, and there is no longer a limit of
+    4,096 initialized globals. The first four stay this tree's habits.
+
+### Added
+
+- **`s25`**: what the poll sweep waits for, and for how long. The listener, a quiet session, output pending, a held
+  page, a full queue, bytes owed to the MUD, a connect under way; and the five timers: the idle reap, the greeting's
+  deadline, the teletype's tick, the chat tick and the connect's deadline.
+- **`s26`**: the fork child's wait during a visit. A key typed during the connect does not end it, the finished connect
+  does, and the key then goes to the MUD. Twenty-five mutants of the code `s25` and `s26` cover, all killed.
+- **`t268`**: the index builds sync only what they wrote. Six mutants, all killed.
+- **`scripts/agnos-smoke.py`** has three more checks, eleven in all. `quiet`: a session stopped at `--More--` costs
+  next to no CPU. `refused` and `silent`: a Descent endpoint that refuses, and one that never answers. `bystander` and
+  `descent` now also fail when the sweep spins, and `read` when it crawls at one segment a second. Six mutants of the
+  wait and of the dial, run on the kernel, each turn one of these checks red. In `silent` the client also types while
+  the dial is pending, and the check fails when the sweep then spins (a seventh mutant). The checks that time an echo
+  also print how busy QEMU was, and how long the host kept it from a CPU.
+- **Smoke 37, § J**: a key typed while a dial is pending leaves the server idle, under poll and under fork, and is
+  read once the dial ends. Its endpoint that never answers is now a loopback listener with a full queue. It was an
+  address in TEST-NET-1, which a machine without a route refuses at once.
+
+### Known limitations (recorded, not fixed)
+
+- **On agnos a reader still gets one segment per round trip**: the kernel keeps one segment in flight per connection.
+  A send window is the kernel's to build (roadmap § Blocked).
+- **aarch64 binaries keep their dead code** (1.33 MB of 1.95): cyrius does not compact it on that target yet.
+
+### Verification
+
+- `cyrius test`: **267/267** + **26/26**, and the same under `--aarch64` (qemu-user). Both fuzz harnesses are green,
+  plain and `--poison=ab`. `cyrius audit` exits 0, and `cyrius lint` finds 0 warnings and 0 untracked deferrals in
+  every source file.
+- **agnos 1.58.2** (`scripts/agnos-smoke.py`, KVM): **11/11**. The 1.13.2 binary fails `silent` and passes the rest. On
+  agnos **1.57.16**, which has neither call, this release is 10/11: only `silent` fails, as before. The machine was
+  heavily loaded, and at `nice 10` `bystander` went red for either build while the non-reader's buffers filled, so
+  these runs had normal priority. Not run under TCG: the guest did not reach its shell in time on this machine.
+- Example smokes on the final tree, with CI's skip lists: poll **40/40**, fork **27/27**. Earlier runs on the same
+  loaded machine failed smoke 19 once under each model and smoke 41 once under poll, for the reasons given above.
+- `scripts/check-toolchain.sh`: the 124 stdlib files of the local toolchain match the 6.7.24 tag.
+  `scripts/check-version-sync.sh --tag 1.13.3` OK. `build/agora`, `--agnos` and `--aarch64` build without a warning.
+
 ## [1.13.2] — 2026-10-31 (agnos: the sweep yields while output moves)
 
 The follow-up 1.12.4 recorded. On agnos a single reader's bulk rate was 48 KB/s under KVM against 2,680 KB/s for

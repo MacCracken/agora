@@ -41,8 +41,8 @@ child an index file names is verified against its own `Reply-To:` before it is l
   complete index. If the record cannot be written, `.complete` is removed (reads scan again) rather than
   leaving a complete index that is silently wrong.
 - **Build** (`reply_index_ensure`, under the board lock): every post on the board — not `post_list`'s
-  newest 4,096 — is read once and its record appended (no fsync), then one `sync()`, then `.complete`. It
-  runs for every board in `serve`'s startup child (alongside the handle index, [0026](0026-handle-index.md)),
+  newest 4,096 — is read once and its record appended (no fsync), then one `sync()`
+  (since 1.13.3 only if there was a record to append), then `.complete`. It runs for every board in `serve`'s startup child (alongside the handle index, [0026](0026-handle-index.md)),
   and for a board on its next reply.
 
 This answers the two-file objection the way the handle index did: the second file is a **derived, verified

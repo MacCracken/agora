@@ -58,7 +58,8 @@ board) blocked the scan — under poll, the whole server (`32-store-hardening.py
 answers). `store_dir_scan` now `stat`s the path and refuses anything that is not `S_IFDIR` before it lists it
 (Linux; agnos has no FIFOs and its listing opens with `AO_DIRECTORY`).
 A swap between the `stat` and the `open` is the residual until the stdlib opens with `O_DIRECTORY` (filed
-upstream: cyrius `docs/development/issues/2026-10-13-dir-list-opens-directory-without-o-directory.md`). Operator-chosen paths outside the store (`--motd`, the user's `--key` file)
+upstream: cyrius `docs/development/issues/2026-10-13-dir-list-opens-directory-without-o-directory.md`; the stdlib
+has done so since cyrius 6.7.11, which closed it for agora at 1.12.2). Operator-chosen paths outside the store (`--motd`, the user's `--key` file)
 keep plain opens: symlinking them is a legitimate operator choice.
 
 ## Consequences
@@ -93,7 +94,7 @@ keep plain opens: symlinking them is a legitimate operator choice.
 - `store_write_atomic` (temp + rename) remains right for files that are *replaced* — saves, the world,
   chat, the registration files; `store_publish` is for files that are *claimed*.
 - `store_publish`'s `durable = 0` skips both fsyncs, for a bulk writer that makes its whole batch durable
-  at once (the handle-index build ends with one `sync()`); a crash can then leave a name holding an empty
+  at once (the handle-index build ends with one `sync()` when it has claims to vouch for); a crash can then leave a name holding an empty
   file, never a partial one, and that caller must treat empty as broken.
 
 ## Alternatives considered

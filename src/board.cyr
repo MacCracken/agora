@@ -518,14 +518,13 @@ fn store_ensure(path): i64 {
 # 1 if `path` is a directory (following a link: an operator may symlink a board
 # directory); else 0.
 #
-# 1.9.1 — store_dir_scan's guard. The stdlib's `dir_list_into` opens a directory
-# with a plain O_RDONLY on Linux — no O_DIRECTORY — so a FIFO where a directory
-# belongs (`.users/`, a board) BLOCKED the scan, and under poll the whole server:
-# with `.users` replaced by a FIFO, a login that falls back to the handle scan hung
-# every session. (ADR 0025's store-open rule covers files; this is its directory
-# half.) A stat first refuses it; a swap between the stat and the open is the
-# residual until the stdlib opens with O_DIRECTORY (filed upstream). store_dir_scan
-# calls it on Linux only (see there).
+# 1.9.1 — store_dir_scan's guard. Until cyrius 6.7.11 the stdlib's `dir_list_into`
+# opened a directory with a plain O_RDONLY on Linux — no O_DIRECTORY — so a FIFO
+# where a directory belongs (`.users/`, a board) BLOCKED the scan, and under poll the
+# whole server: with `.users` replaced by a FIFO, a login that falls back to the
+# handle scan hung every session. (ADR 0025's store-open rule covers files; this is
+# its directory half.) A stat first refuses it, and the stdlib's own open now refuses
+# one swapped in after the stat. store_dir_scan calls it on Linux only (see there).
 fn store_is_dir(path): i64 {
     var st[160];   # STORE_STAT_BYTES
     if (xstat(path, &st) < 0) { return 0; }
@@ -1453,6 +1452,7 @@ fn reply_index_ensure(store, board): i64 {
     var head[2048];   # POST_HEAD_SCAN
     var rb[40];       # BOARD_NAME_MAX + 1
     var ok = 1;
+    var added = 0;
     i = 0;
     while (i < c) {
         var cid = load64(g_dir_ids + i * 8);
@@ -1462,6 +1462,7 @@ fn reply_index_ensure(store, board): i64 {
             if (parent > 0) {
                 if (reply_ref_is(&rb, parent, board, board, parent) == 1) {
                     if (reply_index_add(store, board, parent, cid, 0) != 0) { ok = 0; }
+                    added = added + 1;
                 }
             }
         }
@@ -1473,10 +1474,12 @@ fn reply_index_ensure(store, board): i64 {
     # misses them. Other boards' posts are read without their locks: a published
     # post is immutable and whole.
     if (ok == 1) {
-        if (reply_index_ensure_incoming(store, board) != 0) { ok = 0; }
+        var inc = reply_index_ensure_incoming(store, board);
+        if (inc < 0) { ok = 0; }
+        added = added + inc;
     }
     if (ok == 0) { return 0 - 1; }
-    sys_sync();        # every record on disk before the marker that vouches for them
+    store_batch_sync(added);   # every record on disk before the marker that vouches for them
     var mk[512];
     reply_index_marker(store, board, &mk);
     if (store_publish(&dir, &mk, "complete\n", 9, 1) != 0) {
@@ -1489,7 +1492,8 @@ fn reply_index_ensure(store, board): i64 {
 # `board`'s posts (the caller holds `board`'s lock, inside reply_index_ensure).
 # Reads every other board's posts once: a rebuild is rare (a board's first index,
 # or after an operator deletes `.replies/`), and it is the only way a rebuilt
-# index can be complete. Returns 0, or -1 if a record could not be written.
+# index can be complete. Returns how many it recorded, or -1 if one could not be
+# written.
 fn reply_index_ensure_incoming(store, board): i64 {
     var names = cmd_alloc(1025 * 8);
     var nb = boards_list(store, names, 1024);
@@ -1501,6 +1505,7 @@ fn reply_index_ensure_incoming(store, board): i64 {
     var rb[40];       # BOARD_NAME_MAX + 1
     var bpath[512];   # PATH_MAX_BYTES
     var ok = 1;
+    var added = 0;
     var k = 0;
     while (k < nb) {
         var other = load64(names + k * 8);
@@ -1527,6 +1532,7 @@ fn reply_index_ensure_incoming(store, board): i64 {
                     if (parent > 0) {
                         if (reply_ref_is(&rb, parent, other, board, parent) == 1) {
                             if (reply_index_add_ref(store, board, parent, other, cid, 0) != 0) { ok = 0; }
+                            added = added + 1;
                         }
                     }
                 }
@@ -1536,7 +1542,7 @@ fn reply_index_ensure_incoming(store, board): i64 {
         k = k + 1;
     }
     if (ok == 0) { return 0 - 1; }
-    return 0;
+    return added;
 }
 
 # Build one board's index under its lock, unless it is already complete.

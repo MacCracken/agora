@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # agnos-smoke.py — run agora on a real AGNOS kernel in QEMU and check what only
-# AGNOS can show: the poll sweep's send path (1.12.3 / 1.12.4, ADR 0023).
+# AGNOS can show: the poll sweep's send path (1.12.3 / 1.12.4, ADR 0023) and its
+# wait (1.13.3).
 #
 # Usage:
 #   CYRIUS_DCE=1 cyrius build --agnos src/main.cyr build/agora-agnos
@@ -10,7 +11,9 @@
 # Manual, not CI: it needs an agnos kernel and rootfs built from the agnos
 # repo, gnoboot's BOOTX64.EFI, OVMF, qemu-system-x86_64, parted, sgdisk,
 # mtools and mkfs.ext2. Paths and knobs, all overridable:
-#   AGNOS_KERNEL   ../agnos/build/agnos      (agnos >= 1.57.13 for sock_send_dl #109)
+#   AGNOS_KERNEL   ../agnos/build/agnos      (agnos >= 1.57.18: sock_send_dl #109, the
+#                                            epoll_wait #21 that waits, a connect
+#                                            that does not)
 #   AGNOS_ROOTFS   ../agnos/build/rootfs     (needs bin/agnsh)
 #   GNOBOOT_EFI    ../gnoboot/build/BOOTX64.EFI
 #   AGORA_AGNOS    build/agora-agnos          (the binary under test)
@@ -34,8 +37,8 @@
 #              byte count). Its rate is reported: on agnos >= 1.57.13 the drain
 #              sends without waiting, and the kernel keeps ONE segment in
 #              flight per connection, so a segment goes only once the one
-#              before it is ACKed: one per sweep when the ACK is not back
-#              within the drain (the floor), more when the peer ACKs at once
+#              before it is ACKed; since agora 1.13.3 the sweep's wait ends on
+#              that ACK. Under READ_FLOOR nothing woke it: one segment a second
 #   make-room  four pipelined `read 1` (~245 KB, more than the 128 KB tx queue)
 #              arrive whole: the make-room drain may wait (one send, at most
 #              SESS_DRAIN_WAIT_US = 250 ms) instead of dropping a session whose
@@ -44,36 +47,53 @@
 #              at `--More--` with the rest held in the queue (the drain stops at
 #              the output gate's hold), and Enter turns the pages until every
 #              line has arrived once and the prompt follows
+#   quiet      (1.13.3) with that client stopped at `--More--` again, output held
+#              and nothing to do, QEMU is busy less than QUIET_BUSY of the time
+#              for 5 s. A sweep that waited for a socket it will not write, or did
+#              not wait at all, would run flat out
 #   bystander  while a client with a 4 KB receive buffer asks for ~12 MB and
 #              reads NOTHING, another session's keystroke echo stays prompt
-#              (< 1 s) for SMOKE_STALL_SECS. This is the check that needs the
-#              kernel: once QEMU's buffers fill, the non-reader's window
+#              (< 1 s) for SMOKE_STALL_SECS, and QEMU stays under QUIET_BUSY (as in
+#              `descent`: a sweep that spins still echoes). This is the check that
+#              needs the kernel: once QEMU's buffers fill, the non-reader's window
 #              closes, and a raw sock_send #48 per drain (agora 1.12.2) then
 #              holds the shared sweep for #48's ~8 s progress window, per sweep
 #   dropped    the non-reader stops being served (its queue overflowed) having
 #              been handed less than half of what it asked for. How it ended is
-#              reported but not required: agnos gives up on the closed conn's
-#              held FIN slot after 5 resends (~47 s) and then answers nothing the
-#              peer sends with a RST (agnos issue 2026-10-31), so the host behind
-#              QEMU's user network sees no EOF
+#              reported but not required: agnos resends what the shut window holds,
+#              and the FIN behind it, at intervals that grow to 16 s and gives up
+#              after ~47 s, so the host sees an EOF only when a resend falls in
+#              the seconds this check reads
 #   xreply     (1.13.1, ADR 0035; needs openssl) a logged-in client posts on pub,
 #              replies to it from tech with `reply pub/1`, and pub's `read 1`
 #              lists `tech/1`: a cross-board reply takes both boards' flock#59
 #              locks at once on the agnos kernel, and pub's index is built on
 #              its ext2 store
-#   descent    (needs openssl, for the login signature) a logged-in client
+#   refused    (1.13.3; needs openssl, for the login signature) the Descent's
+#              endpoint refuses the connection: a logged-in client's `descent`
+#              answers "not answering" within 3 s, and never "stepping through"
+#   silent     (1.13.3) the endpoint's SYN gets no answer at all (a listener whose
+#              queue is full): the client is told after the 4 s deadline, and a
+#              bystander's echo stays prompt meanwhile. Through agora 1.13.2 the
+#              connect waited in the kernel, inside the sweep, for ~8 s; so does
+#              this one on an agnos before 1.57.18. The client also presses Enter
+#              while the dial is pending, and QEMU stays under QUIET_BUSY for the
+#              3 s after that: the sweep does not read the client until the dial
+#              ends, so a sweep that still waits for its socket runs flat out
+#   descent    (needs openssl) a logged-in client
 #              steps into the Descent, whose endpoint (<store>/.descent) is a
 #              stub MUD on the host that reads 64 KB and then stops reading;
 #              the client keeps typing (8 MB), and a bystander's echo stays
 #              prompt for SMOKE_STALL_SECS. Through agora 1.12.3 the write to
 #              the MUD was the stdlib's agnos `sys_write`, which retries for a
 #              30 s stall deadline re-armed on progress, inside the sweep
-# Not covered: the #48 fallback on a kernel before 1.57.13 (only a current
-# kernel is booted), and the shutdown goodbye (no signal reaches the guest).
+# Not covered on a current kernel: the fallbacks for an older one (the paced sweep
+# and the blocking connect before 1.57.18, the #48 send before 1.57.13; point
+# AGNOS_KERNEL at one), and the shutdown goodbye (no signal reaches the guest).
 #
 # A FAIL is a result, not a broken harness. Run it against the 1.12.2 agnos
 # binary (AGORA_AGNOS=… AGORA_EXPECT_VERSION=1.12.2) to see `bystander` go red,
-# and against 1.12.3 to see `descent` go red.
+# against 1.12.3 to see `descent` go red, and against 1.13.2 to see `silent`.
 
 import binascii, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 
@@ -102,6 +122,10 @@ ECHO_SLOW_MS = 1000    # smoke 31's bound for a bystander's echo
 MUD_READS = 65536      # what the stub MUD reads before it stops reading
 FLOOD = 8 * 1048576    # what the Descent client types at it
 MUD_BANNER = b"stub MUD ready"
+QUIET_BUSY = 0.25      # of the time, for a sweep with nothing to do or waiting for a stalled peer
+READ_FLOOR = 20        # KB/s for one reader: far under any measured rate, far over one segment a second
+NO_MUD = b"The Descent is not answering"
+RETRY_SECS = 31        # past DESCENT_RETRY_MS: `descent` does not redial for 30 s after a failure
 MORE = b"--More-- (Enter; q to stop)"
 NAWS_80x10 = bytes([255, 251, 31, 255, 250, 31, 0, 80, 0, 10, 255, 240])
 PKCS8 = bytes.fromhex("302e020100300506032b657004220420")   # Ed25519 seed -> DER (smoke 37)
@@ -210,9 +234,9 @@ def sign(nonce):
 
 
 def watch(v, secs):
-    """Type one key at a time for `secs`; (worst echo ms, keys, [(s, ms) of the slow ones])."""
-    worst, n, slow = 0.0, 0, []
-    t_start = time.time()
+    """Type one key at a time for `secs`: (worst echo ms, a line that says so, how busy QEMU was)."""
+    all_ms, slow = [], []
+    t_start, before = time.time(), sched(qemu.pid)
     while time.time() - t_start < secs:
         t0 = time.time()
         v.sendall(b"x")
@@ -222,12 +246,51 @@ def watch(v, secs):
             ms = (time.time() - t0) * 1000
         except OSError:
             ms = 30000.0
-        n += 1
-        worst = max(worst, ms)
+        all_ms.append(ms)
         if ms >= ECHO_SLOW_MS:
             slow.append((round(time.time() - t_start, 1), round(ms)))
         time.sleep(0.2)
-    return worst, n, slow
+    after, took = sched(qemu.pid), time.time() - t_start
+    share = busy(before, after, took)
+    worst = max(all_ms)
+    detail = "worst echo %.0f ms (median %.1f) over %d keys in %d s, QEMU %.0f%% busy" % (
+        worst, sorted(all_ms)[len(all_ms) // 2], len(all_ms), secs, share * 100)
+    starved = starving(before, after, took)
+    if starved > 0.05:
+        detail += " and kept from a CPU %.0f%% of the time (the host is loaded: a slow echo may be its)" % (starved * 100)
+    if slow:
+        detail += "; slow at (s, ms): %s" % slow[:6]
+    return worst, detail, share
+
+
+def sched(pid):
+    """Per thread of `pid`: the seconds it has run, and has waited for a CPU."""
+    out = {}
+    for t in os.listdir("/proc/%d/task" % pid):
+        try:
+            with open("/proc/%d/task/%s/schedstat" % (pid, t)) as f:
+                v = f.read().split()
+        except OSError:
+            continue
+        out[t] = (int(v[0]) / 1e9, int(v[1]) / 1e9)
+    return out
+
+
+def busy(a, b, secs):
+    """How busy the busiest thread was between two sched()s `secs` apart: its running
+    time over the time it had a CPU to run on. A guest that spins reads 100% even when
+    the host's other work leaves it a tenth of a CPU."""
+    top = 0.0
+    for t, (run, wait) in b.items():
+        r0, w0 = a.get(t, (0.0, 0.0))
+        run, wait = run - r0, wait - w0
+        top = max(top, run / max(secs - wait, run, 0.001))
+    return top
+
+
+def starving(a, b, secs):
+    """The part of `secs` the longest-waiting thread was ready to run and had no CPU."""
+    return max((w - a.get(t, (0.0, 0.0))[1]) / secs for t, (_, w) in b.items())
 
 
 def measure(port, idle):
@@ -285,43 +348,67 @@ os.chmod(os.path.join(SEED, "bin/agora"), 0o755)
 seed_store(os.path.join(SEED, "bbs"))
 
 
-class StubMud(threading.Thread):
-    """The Descent's endpoint: greets, reads MUD_READS bytes, then never reads again."""
+class StubMud:
+    """The Descent's endpoint. Bound but not listening at first, so a connection is
+    refused; then `deaf()`, a full queue, so a SYN gets no answer; then `open()`,
+    which greets each caller, reads MUD_READS bytes from it, and never reads again."""
 
     def __init__(self):
-        super().__init__(daemon=True)
         self.ls = socket.socket()
         self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)   # inherited by the accept
         self.ls.bind(("127.0.0.1", 0))
-        self.ls.listen(4)
         self.port = self.ls.getsockname()[1]
         self.got = 0
-        self.conn = None
+        self.conns = []
+        self.filler = None
         self.done = threading.Event()
 
-    def run(self):
+    def deaf(self):
+        """Listen with a queue of one and fill it. True if a second SYN then goes unanswered."""
+        self.ls.listen(0)
+        self.filler = socket.create_connection(("127.0.0.1", self.port), timeout=5)
         try:
-            c, _ = self.ls.accept()
-        except OSError:
-            return
-        self.conn = c
+            socket.create_connection(("127.0.0.1", self.port), timeout=0.5).close()
+        except socket.timeout:
+            return True
+        return False
+
+    def open(self):
+        if self.filler is not None:
+            self.filler.close()
+        self.ls.listen(4)
+        threading.Thread(target=self.accepts, daemon=True).start()
+
+    def accepts(self):
+        # A caller each its own thread: the filler, and a connect the guest gave up
+        # on while the queue was full, arrive here too.
+        while not self.done.is_set():
+            try:
+                c, _ = self.ls.accept()
+            except OSError:
+                return
+            self.conns.append(c)
+            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+    def serve(self, c):
+        got = 0
         try:
             c.sendall(MUD_BANNER + b"\r\n")
-            while self.got < MUD_READS:
+            while got < MUD_READS:
                 d = c.recv(65536)
                 if not d:
                     return
-                self.got += len(d)
+                got += len(d)
+                self.got = max(self.got, got)
         except OSError:
             return
         self.done.wait()
 
     def stop(self):
         self.done.set()
-        for s in (self.conn, self.ls):
+        for s in self.conns + [self.ls]:
             try:
-                if s:
-                    s.close()
+                s.close()
             except OSError:
                 pass
 
@@ -333,7 +420,6 @@ if HAVE_OPENSSL:
     subprocess.run([HOST, "register", "--handle", "qix", "--key", KEY, "--store", os.path.join(SEED, "bbs")],
                    stdout=subprocess.DEVNULL, check=True)
     mud = StubMud()
-    mud.start()
     # QEMU's user network answers the guest's 10.0.2.2 from the host's loopback.
     with open(os.path.join(SEED, "bbs/.descent"), "w") as f:
         f.write("10.0.2.2:%d\n" % mud.port)
@@ -444,7 +530,7 @@ try:
     seen = banner in greet.decode("latin1")
     check("serve", seen, "%d-byte greeting, %s" % (len(greet), ("'%s' seen" if seen else "no '%s'") % banner))
     rate = len(one) / one_s / 1024 if one_s > 0 else 0
-    check("read", len(one) == len(H_ONE),
+    check("read", len(one) == len(H_ONE) and rate >= READ_FLOOR,
           "%d of %d B in %.2f s (%.0f KB/s)" % (len(one), len(H_ONE), one_s, rate))
     check("make-room", len(four) == len(H_FOUR),
           "%d of %d B in %.2f s (%.0f KB/s), more than the 128 KB queue"
@@ -465,6 +551,16 @@ try:
     check("page", stopped and seen.count(b"close the session") == 1 and seen.endswith(b"\r\n> "),
           "stopped at --More--: %s; %d turns; the last line %d time(s); prompt last: %s"
           % (stopped, turns, seen.count(b"close the session"), seen.endswith(b"\r\n> ")))
+
+    # Stopped at a page again: output held on a socket that would take it.
+    pg.sendall(b"help\r\n")
+    held = until(pg, MORE, 20.0).endswith(MORE)
+    time.sleep(1.0)
+    before, t0 = sched(qemu.pid), time.time()
+    time.sleep(5)
+    share = busy(before, sched(qemu.pid), time.time() - t0)
+    check("quiet", held and share < QUIET_BUSY,
+          "held at --More--: %s; QEMU was busy %.0f%% of 5 s" % (held, share * 100))
     pg.close()
 
     # The non-reader first, then a bystander that types one key at a time.
@@ -475,22 +571,13 @@ try:
     a.sendall(b"read 1\r\n" * READS)
     v = connect(HP)
     grab(v, 3.0)
-    worst, n, slow = watch(v, STALL_SECS)
-    detail = "worst echo %.0f ms over %d keys in %d s" % (worst, n, STALL_SECS)
-    if slow:
-        detail += "; slow at (s, ms): %s" % slow[:6]
-    check("bystander", worst < ECHO_SLOW_MS, detail)
+    worst, detail, share = watch(v, STALL_SECS)
+    check("bystander", worst < ECHO_SLOW_MS and share < QUIET_BUSY, detail)
     v.close()
 
     # Read what QEMU and the host buffered for the non-reader. A session agora
     # still served would keep sending once the window reopens; a dropped one
-    # goes quiet. EOF is reported, not required. agora's close leaves the agnos
-    # kernel a held FIN slot, which the persist cap does not cover, so it is
-    # given up on after TCP_RTO_RETRIES (5) resends (1+2+4+8+16+16 s, ~47 s)
-    # with its data and FIN undelivered; after that the kernel drops whatever
-    # the peer sends without a RST (agnos issue 2026-10-31, "a segment for no
-    # connection gets no RST"). So QEMU's user network, and the host behind it,
-    # never see the close.
+    # goes quiet. An EOF is reported, not required (see `dropped` above).
     got, _ = grab(a, 8.0)
     eof = "no EOF"
     try:
@@ -522,6 +609,29 @@ try:
         if not logged:
             check("descent", False, "login failed: %r" % out[-120:])
         else:
+            t0 = time.time()
+            d.sendall(b"descent\r\n")
+            out = until(d, NO_MUD, 20.0)
+            check("refused", NO_MUD in out and b"stepping" not in out and time.time() - t0 < 3,
+                  "told after %.1f s: %s" % (time.time() - t0, NO_MUD in out))
+            time.sleep(RETRY_SECS)
+            deaf = mud.deaf()
+            v = connect(HP)
+            grab(v, 3.0)
+            t0 = time.time()
+            d.sendall(b"descent\r\n")
+            time.sleep(0.4)
+            d.sendall(b"\r\n")
+            worst, detail, share = watch(v, 3)         # inside the 4 s deadline
+            later, rest, _ = watch(v, 6)               # past it, and past the ~8 s of a blocking connect
+            out = until(d, NO_MUD, 20.0)
+            check("silent", deaf and NO_MUD in out and b"stepping" not in out
+                  and max(worst, later) < ECHO_SLOW_MS and share < QUIET_BUSY,
+                  "SYN unanswered: %s; told: %s; a key typed in the dial, then %s; after that %s"
+                  % (deaf, NO_MUD in out, detail, rest))
+            v.close()
+            time.sleep(max(0.0, RETRY_SECS + 9 - (time.time() - t0)))
+            mud.open()
             d.sendall(b"descent\r\n")
             out = until(d, MUD_BANNER, 30.0)
             if MUD_BANNER not in out:
@@ -536,12 +646,9 @@ try:
                 threading.Thread(target=flood, daemon=True).start()
                 v = connect(HP)
                 grab(v, 3.0)
-                worst, n, slow = watch(v, STALL_SECS)
-                detail = "worst echo %.0f ms over %d keys in %d s; the MUD read %d B, then stopped" % (
-                    worst, n, STALL_SECS, mud.got)
-                if slow:
-                    detail += "; slow at (s, ms): %s" % slow[:6]
-                check("descent", worst < ECHO_SLOW_MS and mud.got >= MUD_READS, detail)
+                worst, detail, share = watch(v, STALL_SECS)
+                check("descent", worst < ECHO_SLOW_MS and share < QUIET_BUSY and mud.got >= MUD_READS,
+                      "%s; the MUD read %d B, then stopped" % (detail, mud.got))
                 v.close()
         d.close()
 

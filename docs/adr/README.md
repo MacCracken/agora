@@ -15,7 +15,7 @@ Per [first-party-documentation § ADRs](https://github.com/MacCracken/agnosticos
 
 | # | Title | Status |
 |---|---|---|
-| 0001 | [Cross-platform listener decoupled from AGNOS](0001-cross-platform-listener-decoupled-from-agnos.md) | Accepted (2026-05-23) |
+| 0001 | [Cross-platform listener decoupled from AGNOS](0001-cross-platform-listener-decoupled-from-agnos.md) | Accepted (2026-05-23); amended at 1.7.0 and 1.13.3 (the other platforms) |
 | 0002 | [One file per post for the M5 storage layout](0002-one-file-per-post-storage.md) | Accepted (2026-05-23); crash consistency amended by 0025 (1.9.0) |
 | 0003 | [RFC-822-shaped post headers (Subject + Date)](0003-rfc-822-post-headers.md) | Accepted (2026-05-23) |
 | 0004 | [Board layout: flat-root = main, subdirs = named](0004-board-layout.md) | Accepted (2026-05-23) |
@@ -37,7 +37,7 @@ Per [first-party-documentation § ADRs](https://github.com/MacCracken/agnosticos
 | 0020 | [Door descriptor registry (table-driven door dispatch)](0020-door-descriptor-registry.md) | Accepted (2026-06-15) — 1.4.6 |
 | 0021 | [The per-command scratch arena](0021-per-command-scratch-arena.md) | Accepted (2026-07-25) — 1.6.2 |
 | 0022 | [The door-state free hook (`DD_FREE`)](0022-door-state-free-hook.md) | Accepted (2026-07-26) — 1.6.3 |
-| 0023 | [The dual serve model: fork per accept, or one process polling all sessions](0023-dual-serve-model.md) | Accepted (2026-07-26) — records 1.5.0/1.6.0; amends 0007 |
+| 0023 | [The dual serve model: fork per accept, or one process polling all sessions](0023-dual-serve-model.md) | Accepted (2026-07-26) — records 1.5.0/1.6.0; amends 0007; the agnos sweep amended at 1.13.2 and 1.13.3 |
 | 0024 | [Stored text is sanitized at egress, in UTF-8 mode](0024-egress-text-sanitization.md) | Accepted (2026-10-12) — 1.8.0; amended by 0036 |
 | 0025 | [Store I/O: regular files only, and an exclusive crash-safe publish](0025-store-io-regular-files-and-publish.md) | Accepted (2026-10-13) — 1.9.0; amends 0002 |
 | 0026 | [The handle index: one claim file per handle](0026-handle-index.md) | Accepted (2026-10-13) — 1.9.0; amends 0006 |
@@ -45,7 +45,7 @@ Per [first-party-documentation § ADRs](https://github.com/MacCracken/agnosticos
 | 0028 | [Board policy modes that mean something: members-only, anonymous posting, admins by key](0028-board-policy-modes.md) | Accepted (2026-10-13) — 1.9.2; amends 0006 |
 | 0029 | [Telnet conformance: agora as the LINEMODE server, and the line editor](0029-telnet-conformance.md) | Accepted (2026-10-13) — 1.10.0 |
 | 0030 | [Terminal-aware output: wrap to the window the client reports](0030-terminal-aware-output.md) | Accepted (2026-10-13) — 1.10.1; amended by 0034 |
-| 0031 | [Descent as a session state, readiness-driven serve loops, and option resync on return](0031-descent-session-state.md) | Accepted (2026-10-13) — 1.11.0; amends 0007, 0017, 0023 |
+| 0031 | [Descent as a session state, readiness-driven serve loops, and option resync on return](0031-descent-session-state.md) | Accepted (2026-10-13) — 1.11.0; amends 0007, 0017, 0023; amended at 1.13.3 (its agnos half, and what a visit waits on) |
 | 0032 | [The daily ration: game days per UTC day, for runs that persist](0032-daily-ration.md) | Accepted (2026-10-13) — 1.12.0; amends 0009, 0010, 0016 |
 | 0033 | [Provably fair wagers: committed seeds, and an audit trail anyone can check](0033-provably-fair-wagers.md) | Accepted (2026-10-14) — 1.12.1; amends 0013, 0016 |
 | 0034 | [The output gate: page stops, the teletype, and a greeting that waits for the terminal type](0034-output-gate.md) | Accepted (2026-10-31) — 1.13.0; amends 0009, 0023, 0030 |

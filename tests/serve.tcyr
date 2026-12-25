@@ -1924,8 +1924,202 @@ fn s24_tx_moving(): i64 {
     return 0;
 }
 
+# The events of `fd` in the list serve_poll_fds filled, or -1 if it is not there;
+# a second entry for the same fd is -2 (agnos keeps one watch per socket).
+fn st_poll_ev(fds, nf, fd): i64 {
+    var ev = 0 - 1;
+    var i = 0;
+    while (i < nf) {
+        if (load32(fds + i * 8) == fd) {
+            if (ev != (0 - 1)) { return 0 - 2; }
+            ev = load16(fds + i * 8 + 4);
+            if (load16(fds + i * 8 + 6) != 0) { return 0 - 3; }
+        }
+        i = i + 1;
+    }
+    return ev;
+}
+
+# s25 — what the poll sweep waits for, and for how long (serve_poll_fds, 1.13.3:
+# poll(2) on Linux and epoll_wait on agnos take the same list). A socket the sweep
+# would not act on must not be listed for that event: the wait would return at once,
+# for ever. The fds here are numbers only; nothing waits on them.
+fn s25_poll_wait_list(): i64 {
+    var name = "s25_poll_wait_list";
+    var saved = g_sess_pool;
+    g_sess_pool = 0;
+    session_pool_init();
+    g_serve_mode = SERVE_POLL;
+    var fds = alloc(POLL_FDS_MAX * 8);
+    var w = alloc(8);
+    var now = 1000000;
+    # Nobody connected: the listener first, then the signalfd if there is one.
+    var nf = serve_poll_fds(fds, 7, 9, now, w);
+    if (nf != 2)                                { st_fail(name, "idle: not two entries"); return 1; }
+    if (load32(fds) != 7)                       { st_fail(name, "the listener is not first"); return 1; }
+    if (st_poll_ev(fds, nf, 7) != POLL_IN)      { st_fail(name, "idle: the listener"); return 1; }
+    if (st_poll_ev(fds, nf, 9) != POLL_IN)      { st_fail(name, "idle: the signalfd"); return 1; }
+    if (load64(w) != POLL_WAIT_MAX_MS)          { st_fail(name, "idle: the wait"); return 1; }
+    if (serve_poll_fds(fds, 7, 0 - 1, now, w) != 1) { st_fail(name, "no signalfd: one entry"); return 1; }
+    # One quiet session at the prompt.
+    var s = session_acquire(21);
+    store64(s + SESS_GREETED, 1);
+    store64(s + SESS_LAST_MS, now);
+    nf = serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (nf != 2)                                { st_fail(name, "one session: two entries"); return 1; }
+    if (st_poll_ev(fds, nf, 21) != POLL_IN)     { st_fail(name, "a quiet session is read only"); return 1; }
+    # Its idle reap is the next timer; an overdue one is no wait, never a negative.
+    store64(s + SESS_LAST_MS, now - SESS_IDLE_MS + 300);
+    serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (load64(w) != 300)                       { st_fail(name, "the idle reap's timer"); return 1; }
+    store64(s + SESS_LAST_MS, now - SESS_IDLE_MS - 5);
+    serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (load64(w) != 0)                         { st_fail(name, "an overdue timer"); return 1; }
+    store64(s + SESS_LAST_MS, now);
+    # A greeting that waits for the terminal type, then the teletype's clock.
+    store64(s + SESS_GREETED, 0);
+    store64(s + SESS_GREET_DUE, now + 170);
+    serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (load64(w) != 170)                       { st_fail(name, "the greeting's deadline"); return 1; }
+    store64(s + SESS_GREETED, 1);
+    serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (load64(w) != POLL_WAIT_MAX_MS)          { st_fail(name, "greeted: the wait"); return 1; }
+    store64(s + SESS_GATE, GATE_TYPE);
+    serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (load64(w) != TYPE_TICK_MS)              { st_fail(name, "the teletype's tick"); return 1; }
+    store64(s + SESS_GATE, GATE_OFF);
+    # A chat session's next tail tick.
+    store64(s + SESS_MODE, MODE_CHAT);
+    store64(s + SESS_CHAT_TICK_MS, now - CHAT_TICK_MS + 40);
+    serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (load64(w) != 40)                        { st_fail(name, "the chat tick's timer"); return 1; }
+    store64(s + SESS_MODE, MODE_COMMAND);
+    # Output to send, then the same output held at a page stop.
+    store64(s + SESS_TX_LEN, 100);
+    nf = serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (st_poll_ev(fds, nf, 21) != (POLL_IN | POLL_OUT)) { st_fail(name, "output pending"); return 1; }
+    store64(s + SESS_GATE, GATE_PAGED);
+    store64(s + SESS_TX_HOLD, 0);
+    nf = serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (st_poll_ev(fds, nf, 21) != POLL_IN)     { st_fail(name, "a held page waits to write"); return 1; }
+    store64(s + SESS_GATE, GATE_OFF);
+    store64(s + SESS_TX_LEN, 0);
+    # The Descent: connecting, connected, a client that is behind, a MUD that is.
+    store64(s + SESS_MODE, MODE_DESCENT);
+    store64(s + SESS_MUD_FD, 22);
+    store64(s + SESS_DESC_PHASE, DESC_CONNECTING);
+    store64(s + SESS_DESC_DEADLINE, now + 250);
+    nf = serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (st_poll_ev(fds, nf, 22) != (POLL_IN | POLL_OUT)) { st_fail(name, "a connect under way"); return 1; }
+    if (st_poll_ev(fds, nf, 21) != (0 - 1))     { st_fail(name, "the client, read during a connect"); return 1; }
+    if (load64(w) != 250)                       { st_fail(name, "the connect's deadline"); return 1; }
+    store64(s + SESS_TX_LEN, 100);
+    nf = serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (st_poll_ev(fds, nf, 21) != POLL_OUT)    { st_fail(name, "output pending during a connect"); return 1; }
+    store64(s + SESS_TX_LEN, 0);
+    store64(s + SESS_DESC_PHASE, DESC_PROXY);
+    nf = serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (st_poll_ev(fds, nf, 22) != POLL_IN)     { st_fail(name, "connected: the MUD is read"); return 1; }
+    if (st_poll_ev(fds, nf, 21) != POLL_IN)     { st_fail(name, "connected: the client is read"); return 1; }
+    if (load64(w) != POLL_WAIT_MAX_MS)          { st_fail(name, "connected: the wait"); return 1; }
+    # No idle reap during a visit, however long ago the last line was.
+    store64(s + SESS_LAST_MS, now - SESS_IDLE_MS - 5);
+    serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (load64(w) != POLL_WAIT_MAX_MS)          { st_fail(name, "a visit under the idle reap's timer"); return 1; }
+    store64(s + SESS_LAST_MS, now);
+    store64(s + SESS_TX_LEN, SESS_TX_CAP - DESCENT_PROXY_BUF);
+    nf = serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (st_poll_ev(fds, nf, 22) != POLL_IN)     { st_fail(name, "room for exactly one MUD read"); return 1; }
+    store64(s + SESS_TX_LEN, SESS_TX_CAP - DESCENT_PROXY_BUF + 1);
+    nf = serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (st_poll_ev(fds, nf, 22) != (0 - 1))     { st_fail(name, "no room for the MUD's bytes"); return 1; }
+    if (st_poll_ev(fds, nf, 21) != (POLL_IN | POLL_OUT)) { st_fail(name, "a client that is behind"); return 1; }
+    store64(s + SESS_TX_LEN, 0);
+    store64(s + SESS_RX_LEN, 5);
+    nf = serve_poll_fds(fds, 7, 0 - 1, now, w);
+    if (st_poll_ev(fds, nf, 22) != (POLL_IN | POLL_OUT)) { st_fail(name, "bytes owed to the MUD"); return 1; }
+    if (st_poll_ev(fds, nf, 21) != (0 - 1))     { st_fail(name, "a client the pump will not read"); return 1; }
+    # Every slot in the Descent fits the array.
+    var i = 0;
+    while (i < MAX_SESS) {
+        var t = load64(g_sess_pool + i * 8);
+        if (load64(t + SESS_ACTIVE) == 0) { t = session_acquire(100 + i); }
+        store64(t + SESS_LAST_MS, now);
+        store64(t + SESS_GREETED, 1);
+        store64(t + SESS_RX_LEN, 0);
+        store64(t + SESS_MODE, MODE_DESCENT);
+        store64(t + SESS_DESC_PHASE, DESC_PROXY);
+        store64(t + SESS_MUD_FD, 200 + i);
+        i = i + 1;
+    }
+    nf = serve_poll_fds(fds, 7, 9, now, w);
+    if (nf != POLL_FDS_MAX)                     { st_fail(name, "64 visits do not fill the array exactly"); return 1; }
+    g_sess_pool = saved;
+    st_pass(name);
+    return 0;
+}
+
+# s26 — the fork child's wait during a visit (descent_fork_step, 1.13.3). A key
+# typed while the connect is under way must not end the wait, because the pump does
+# not read it yet; once the connect is over the client is waited on again, and that
+# same key goes to the MUD. A connect under way is a socket that is not writable: a
+# socketpair end whose buffer is full.
+fn s26_fork_visit_wait(): i64 {
+    var name = "s26_fork_visit_wait";
+    g_serve_mode = SERVE_FORK;
+    var cp = alloc(16);
+    var mp = alloc(16);
+    if (st_pair(cp) != 0) { st_fail(name, "socketpair"); return 1; }
+    if (st_pair(mp) != 0) { st_fail(name, "socketpair"); return 1; }
+    var mfd = load64(mp);
+    var mpeer = load64(mp + 8);
+    sock_set_nonblocking(mfd);
+    var buf = alloc(65536);
+    memset(buf, 45, 65536);
+    var n = 1;
+    while (n > 0) { n = sys_write(mfd, buf, 4096); }
+    var s = st_session(load64(cp));
+    var obs = alloc(TOB_SIZE);
+    tobs_init(obs, load64(s + SESS_TS));
+    store64(s + SESS_DESC_OBS, obs);
+    store64(s + SESS_MODE, MODE_DESCENT);
+    store64(s + SESS_MUD_FD, mfd);
+    store64(s + SESS_DESC_PHASE, DESC_CONNECTING);
+    store64(s + SESS_DESC_DEADLINE, clock_now_ms() + 60000);
+    store64(s + SESS_DESC_LAST_MS, clock_now_ms());
+    sys_write(load64(cp + 8), "x", 1);
+    var t0 = clock_now_ms();
+    if (descent_fork_step(s) != 0)              { st_fail(name, "a pending connect closed the session"); return 1; }
+    if (clock_now_ms() - t0 < POLL_WAIT_MAX_MS / 2) {
+        st_fail(name, "a key typed during a connect ended the wait");
+        return 1;
+    }
+    if (load64(s + SESS_DESC_PHASE) != DESC_CONNECTING) { st_fail(name, "connected to a full socket"); return 1; }
+    # The connect completes: the buffer is taken, so the socket is writable.
+    n = 1;
+    while (n > 0) { n = st_recv_some(mpeer, buf, 65536, 0); }
+    t0 = clock_now_ms();
+    descent_fork_step(s);
+    if (clock_now_ms() - t0 >= POLL_WAIT_MAX_MS / 2) {
+        st_fail(name, "the finished connect did not end the wait");
+        return 1;
+    }
+    if (load64(s + SESS_DESC_PHASE) != DESC_PROXY) { st_fail(name, "the finished connect was not seen"); return 1; }
+    t0 = clock_now_ms();
+    descent_fork_step(s);
+    if (clock_now_ms() - t0 >= POLL_WAIT_MAX_MS / 2) { st_fail(name, "the key did not end the next wait"); return 1; }
+    if (st_recv_some(mpeer, buf, 65536, 500) != 1) { st_fail(name, "the key did not reach the MUD"); return 1; }
+    if (load8(buf) != 120)                      { st_fail(name, "the MUD got another byte"); return 1; }
+    file_close(mfd);
+    file_close(mpeer);
+    file_close(load64(cp));
+    file_close(load64(cp + 8));
+    st_pass(name);
+    return 0;
+}
+
 # Entry point: make a per-pid scratch store under /tmp, register the doors,
-# run s01..s24, remove the store, print the totals, and return 1 on any failure.
+# run s01..s26, remove the store, print the totals, and return 1 on any failure.
 fn serve_tests(): i64 {
     alloc_init();
     syscall(1, 1, "agora serve-layer tests (src/main.cyr)\n", 39);
@@ -1961,6 +2155,8 @@ fn serve_tests(): i64 {
     s22_cross_board_session();
     s23_raw_board();
     s24_tx_moving();
+    s25_poll_wait_list();
+    s26_fork_visit_wait();
 
     st_rmtree(root);
     syscall(1, 1, "tests: ", 7);

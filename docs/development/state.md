@@ -6,10 +6,10 @@ type: state
 
 # agora — State Snapshot
 
-> **Last refresh**: 2026-10-31 — **1.13.2 cut**: 1.12.4's agnos throughput follow-up. The agnos poll sweep
-> yields instead of sleeping while output is moving, so a single reader's `read` rose from 49 to 276–415 KB/s under
-> KVM, with no spinning for a stalled reader. The kernel's half (one segment in flight, no wait for "writable") is
-> filed with agnos. 290 tests (`s24`).
+> **Last refresh**: 2026-12-24 — **1.13.3 cut**: cyrius 6.7.24 and darshana 1.8.1, and the two things agora waited
+> for on agnos: the poll sweep waits on readiness and the Descent's connect does not block (agnos ≥ 1.57.18). A
+> first start on a new store no longer waits for a machine-wide `sync(2)`. `build/agora` 1,231,344 → 583,856 B, all
+> toolchain. 293 tests.
 > **Replace this paragraph each release — do not append to it.** History lives in [`CHANGELOG.md`](../../CHANGELOG.md) and git.
 
 Per [first-party-documentation § CLAUDE.md](https://github.com/MacCracken/agnosticos/blob/main/docs/development/planning/first-party-documentation.md#claudemd), CLAUDE.md holds **durable rules**; this file holds **volatile state**. If a claim drifts within a minor's worth of work, it belongs here, not in CLAUDE.md.
@@ -49,9 +49,9 @@ Per [first-party-documentation § CLAUDE.md](https://github.com/MacCracken/agnos
      replaces the inode [1.7.0].
    - **`main.cyr` is testable since 1.8.2** — `tests/serve.tcyr` includes it under `#define AGORA_TEST`
      (its entry point is `#ifndef AGORA_TEST`). The module suite (`tests/agora.tcyr`) still does not.
-   - **Never `+` two string literals** — Cyrius has no string concatenation; `+` adds the POINTERS. Split a
-     long literal into two consecutive emit/send calls (and mind a capped emitter, `emit_cstr`, which writes
-     all-or-nothing).
+   - **`+` joins two string LITERALS and nothing else** — `"a" + "b"` is one literal since cyrius 6.7.19 (it added
+     the two pointers before). With a variable on either side, `+` is still pointer arithmetic. Mind a capped
+     emitter with a long literal: `emit_cstr` writes all or nothing.
    - **Don't edit a shell script while bash is running it** — bash reads it incrementally; the 1.8.2 runner's
      first summary line was garbled that way.
    - **Verify a toolchain snapshot against its tag** before trusting a size or bench number —
@@ -63,23 +63,31 @@ Per [first-party-documentation § CLAUDE.md](https://github.com/MacCracken/agnos
    - **The stdlib can change a primitive's blocking behaviour under you** [1.8.1]: cyrius 6.6.7 made the
      agnos socket `sys_write` retry for up to 30 s, which silently broke `session_drain`'s bound at the
      1.8.0 pin move. On a toolchain bump, re-read the bodies of the syscall wrappers the serve loops use.
-   - **On agnos the sweep yields only while output MOVES** [1.13.2]: `poll_tx_moving` is true while a session
-     has releasable output and some drain sent within `TX_MOVING_MS`; otherwise it sleeps `POLL_MS`. Never yield
-     on "has output" alone: a stalled reader's queue is never empty, and the loop would wake on every interrupt
-     for as long as it stays connected.
+   - **One wait list for both targets** [1.13.3]: `serve_poll_fds` says what the sweep waits for; Linux gives the
+     list to `poll(2)`, agnos to one epoll instance (`agnos_poll_wait`). A new socket or timer goes there, and
+     never a socket the sweep will not read or write now, or the wait returns at once, for ever (`s25`; for the
+     fork child's wait, `s26`).
+   - **Ask agnos for a feature with a call that tells you** [1.13.3]: a kernel before 1.57.17 answers 0 to
+     `epoll_ctl`'s SET and watches nothing, and the first version of the wait, gated on that answer, slept through
+     every key on 1.57.16. `sys_power_source() >= 0` (agnos 1.57.18) is the question. Older kernels keep 1.13.2's
+     sweep: `poll_tx_moving` yields while output MOVES, never on "has output", or a stalled reader holds it awake.
+   - **`sync(2)` waits for the whole machine** [1.13.3]: the two index builds call it (`store_batch_sync`), only
+     when they wrote something. Until then a first start on an empty store took seconds beside a busy disk.
    - **On agnos, "no wait" is a NEGATIVE ceiling** [1.12.3]: `sock_send_dl` #109 reads a 0 ceiling as NO
      ceiling (exactly #48, ~8 s per stall), so `session_drain_wait` passes -1, never 0. It also reads the
      stdlib's private `_agnos_sdl_ok` (1 = the call just made was #109) and calls `_agnos_sock_send_left`:
-     re-read both on every toolchain bump. The kernel keeps one segment in flight, so a no-wait drain moves
-     one segment per sweep; only make-room and the shutdown goodbye may wait (`SESS_DRAIN_WAIT_US`).
+     re-read both on every toolchain bump (unchanged at 6.7.24). The kernel keeps one segment in flight, so a
+     no-wait drain moves one segment per sweep; only make-room and the shutdown goodbye may wait
+     (`SESS_DRAIN_WAIT_US`). The Descent's dial and the wait also use private names, `_agnos_sock_bind`,
+     `_agnos_fd_conn`, `_agnos_fd_listen` and `_agnos_bswap32` [1.13.3].
    - **agnos has no `/dev`** [1.12.4]: entropy is `random_bytes` (getrandom #45), never a file open of
      `/dev/urandom`, which failed every login there until 1.12.4. Only a run on agnos shows this kind of
      gap: `python3 scripts/agnos-smoke.py` (manual; needs the sibling agnos and gnoboot builds) before any
      cut that touches an agnos path.
-   - **agnos drops a closed conn's peer silently** [1.12.4, corrected 1.13.0]: a conn closed with bytes held
-     into a zero window becomes a held FIN slot, which the kernel's persist cap does not cover. It is given
-     up on after five resends (~47 s), and every later segment from the peer is dropped without a RST (agnos
-     issue 2026-10-31), so a dropped client never sees EOF. Do not write an agnos check that waits for one.
+   - **A dropped client on agnos may hear about it late** [1.12.4, corrected 1.13.0 and 1.13.3]: a conn closed with
+     bytes held into a zero window becomes a held FIN slot. The kernel gives up on it after five resends (~47 s).
+     Since agnos 1.57.17 the peer's next segment then gets a RST; before, it was dropped in silence. Do not write
+     an agnos check that waits for an EOF.
    - **Poll fairness is a per-sweep line budget** [1.8.1]: `process_rx(s, start, n, budget)` parks the
      rest of a recv in the slot. Anything new that dispatches lines must count against it (1.13.0: so does
      a page-stop key, which moves up to 128 KB of held output).
@@ -112,11 +120,11 @@ Per [first-party-documentation § CLAUDE.md](https://github.com/MacCracken/agnos
      them until the index directory is deleted; the next `serve` rebuilds it. Both verify what they DO name.
    - **`is_dir` takes a `Str`, not a cstring** [1.9.0] (`path_str(p)`), and answers 0 for anything else —
      silently. Use `store_is_dir` / `store_name_exists` for cstring paths.
-   - **A FIFO left in a test store hangs the next run** — the stdlib's directory listing opens with plain
-     `O_RDONLY`. Tests unlink what they `mknod`; `t_rmtree` unlinks before it lists.
+   - **Tests unlink what they `mknod`**, and `t_rmtree` unlinks before it lists. (Until cyrius 6.7.11 the stdlib's
+     directory listing opened with plain `O_RDONLY`, so a FIFO left in a test store hung the next run.)
    - **A 16-hex `.admins` entry is a fingerprint, never a handle** [1.9.2] — handles may be 16 hex digits,
      and matching both ways lets anyone register an admin's fingerprint as a handle. Keep the split strict.
-   - **`match` and `mod` are reserved words** — and `print(lit, N)` with a hand-counted N goes wrong silently
+   - **`match`, `mod` and, since cyrius 6.7.x, `trait`, `const`, `true`, `false`, `do` and `dyn` are reserved words** — and `print(lit, N)` with a hand-counted N goes wrong silently
      (a stray byte); the 1.9.2 CLI uses `cli_put` (strlen).
    - **Echo depends on LINEMODE** [1.10.0]: with EDIT on, agora says WONT ECHO and the client echoes. Raw-socket
      smokes never agree LINEMODE, so they still see server echo — a smoke that agrees it must expect none.
@@ -128,8 +136,9 @@ Per [first-party-documentation § CLAUDE.md](https://github.com/MacCracken/agnos
    - **A Descent visit is a session state** [1.11.0, ADR 0031]: while `MODE_DESCENT`, the session's receive
      buffer (`SESS_RX_OFF..SESS_RX_LEN`) holds client bytes owed to the MUD — they are NOT a parked
      remainder (the sweep must not treat them as one, or the wait spins) and never run as BBS commands. The
-     readiness wait must not watch a socket the pump will not read (client while bytes are pending; MUD while
-     the client's queue is full), or it spins.
+     readiness wait must not watch a socket the pump will not read (client while bytes are pending or the connect
+     is under way; MUD while the client's queue is full), or it spins. `descent_events` is that rule, for both
+     serve models [1.13.3]: until then each had its own copy, and both forgot the connect.
    - **A new door is checked by being added** [1.11.1]: give it the next GAME_* id, move `GAME_LAST`, add its
      registry block — `s13` then requires its slots to be consistent, drives it (with a save round trip) and
      fails if 200 drives leak; names, usage lines and the couch come from the registry. Release a door state
@@ -171,54 +180,55 @@ Per [first-party-documentation § CLAUDE.md](https://github.com/MacCracken/agnos
 
 | Field | Value |
 |---|---|
-| **Released** | `1.13.2` (2026-10-31) — agnos: the sweep yields while output moves (49 → 276–415 KB/s). Previous: `1.13.1` (2026-10-31) — cross-board replies, raw boards |
+| **Released** | `1.13.3` (2026-12-24) — cyrius 6.7.24, darshana 1.8.1; agnos: a readiness wait and a Descent connect that does not block. Previous: `1.13.2` (2026-10-31) — agnos: the sweep yields while output moves |
 | **In flight** | none — next is **1.14.0** (QUEST async PvP), see § In-flight slot |
-| **Toolchain pin** | cyrius `6.7.18` (`cyrius.cyml [package].cyrius`; at 1.12.2 the local snapshot's 113 stdlib files and its `cycc` were verified byte-identical to the tag, and `SOURCE_COMMIT` matches it) |
+| **Toolchain pin** | cyrius `6.7.24` (`cyrius.cyml [package].cyrius`; at 1.13.3 the local snapshot's 124 stdlib files were compared with the tag, `SOURCE_COMMIT` matches it, and the build ran the snapshot's `cycc`) |
 | **Source of truth** | `VERSION` at the repo root |
 
 ## Build artifacts
 
-| Artifact | Size (1.13.1) | Build line |
+| Artifact | Size (1.13.3) | Build line |
 |---|---|---|
-| `build/agora` | **1,231,328 B** (+17,120 vs 1.13.0, cross-board replies and raw boards; 1.13.0 was +12,720 vs 1.12.4, the output gate; 1.12.2 was +78,880 vs 1.12.1, all toolchain — see below) | `CYRIUS_DCE=1 cyrius build src/main.cyr build/agora` |
-| `build/agora-agnos` | 1,223,856 B (+17,120 vs 1.13.0; 1.12.2: +78,944) | `CYRIUS_DCE=1 cyrius build --agnos src/main.cyr build/agora-agnos` |
-| aarch64 | 2,943,264 B (+736 vs 1.13.0; 1.12.2: +410,664 — aarch64 ELF does no DCE compaction, so it keeps all of 6.7.18's new stdlib code, +291,632 B; its segments align to 64 KB, so it grows in steps) | `cyrius build --aarch64 …` |
+| `build/agora` | **583,856 B** (1.13.2: 1,231,344) | `CYRIUS_DCE=1 cyrius build src/main.cyr build/agora` |
+| `build/agora-agnos` | 587,728 B (1.13.2: 1,223,872) | `CYRIUS_DCE=1 cyrius build --agnos src/main.cyr build/agora-agnos` |
+| aarch64 | 2,130,944 B (1.13.2: 2,943,280) — aarch64 ELF does no DCE compaction, so its code segment is still 1.95 MB; its segments align to 64 KB, so it grows in steps | `cyrius build --aarch64 …` |
 
 The release workflow publishes all three (`agora-<ver>-x86_64-linux`, `-aarch64-linux`, `-x86_64-agnos`)
 with `SHA256SUMS` since 1.8.2.
 
 Size history worth knowing: 14.57 MB at 1.6.6 → 2.01 MB at 1.6.7 (bundled sigil dropped ~12.6 MB of
-banked `.bss` — not a DCE win) → 0.97 MB at 1.7.1 onward. `CYRIUS_DCE=1` NOP-fills dead code and keeps
-all `.bss` and every literal dead code reads. 1.12.2's +78,880 B is all in the data segment (+82,976; code
-shrank 3,896 B) and all toolchain: bayan 1.11.1 added ~307 KB of Unicode tables agora never reads (roadmap
-§ Blocked, the DCE row), sigil 3.13.12 dropped a 256 KB static buffer, and the remaining ~38 KB is the rest of the
-stdlib's growth. The `large static data` warning is gone: agora's
-static arrays are now under the compiler's 128 KB threshold.
+banked `.bss` — not a DCE win) → 0.97 MB at 1.7.1 → 1.23 MB at 1.12.2–1.13.2 (bayan's Unicode tables, ~307 KB of
+literals only dead code read) → 0.58 MB at 1.13.3. That last step is the toolchain's too: bayan 1.11.7 no longer
+brings those tables, and since cyrius 6.7.21 `CYRIUS_DCE=1` drops the globals and literals only dead code reads as
+well as the code. The data segment went from 583,824 to 87,816 B (164,448 without DCE), and the code from 643,912
+to 492,072.
 
 ## Tests + benchmarks
 
-| Surface | Status (1.13.1) |
+| Surface | Status (1.13.3) |
 |---|---|
-| `tests/agora.tcyr` | **266** module tests (src/test.cyr until 1.8.2; 1.12.1: t261–t262; 1.12.4: `t263` the CSPRNG nonce; 1.13.0: `t264` page ends, plain types, escape stripping; 1.13.1: `t265`–`t267` references, the cross-board index, the art whitelist) — also under `cyrius test --aarch64` (qemu) |
-| `tests/serve.tcyr` | **24** serve-layer tests (1.13.2: `s24` the agnos sweep's moving rule; 1.13.1: `s22` cross-board replies over the session, `s23` a raw board — 14 mutants, all killed) (1.11.1: `s13` registry conformance, `s14` world-pointer guard; 1.12.0: `s15` `--door-days`; 1.12.1: `s16` the wager audit trail; 1.12.3: `s17` make-room compacts before it drains; 1.13.0: `s18`–`s21` the page stop under poll and fork, the deferred greeting, the teletype — 15 mutants, all killed) (src/main.cyr over a socketpair; new at 1.8.2, mutation-checked) — also under qemu. The agnos send arm compiles only under `--agnos` and runs only on an agnos kernel, so no test reaches it |
+| `tests/agora.tcyr` | **267** module tests (1.13.3: `t268` the index builds sync only what they wrote; src/test.cyr until 1.8.2; 1.12.1: t261–t262; 1.12.4: `t263` the CSPRNG nonce; 1.13.0: `t264` page ends, plain types, escape stripping; 1.13.1: `t265`–`t267` references, the cross-board index, the art whitelist) — also under `cyrius test --aarch64` (qemu) |
+| `tests/serve.tcyr` | **26** serve-layer tests (1.13.3: `s25` what the sweep waits for, and how long, `s26` the fork child's wait during a visit — 25 mutants, all killed; 1.13.2: `s24` the agnos sweep's moving rule; 1.13.1: `s22` cross-board replies over the session, `s23` a raw board — 14 mutants, all killed) (1.11.1: `s13` registry conformance, `s14` world-pointer guard; 1.12.0: `s15` `--door-days`; 1.12.1: `s16` the wager audit trail; 1.12.3: `s17` make-room compacts before it drains; 1.13.0: `s18`–`s21` the page stop under poll and fork, the deferred greeting, the teletype — 15 mutants, all killed) (src/main.cyr over a socketpair; new at 1.8.2, mutation-checked) — also under qemu. The agnos arms (the send, the wait, the Descent's dial) compile only under `--agnos` and run only on an agnos kernel, so no test here reaches them: `scripts/agnos-smoke.py` does |
 | `fuzz/telnet_iac.fcyr` | green plain, `--poison` and `--poison=ab` (CI runs plain + `ab` since 1.8.2); since 1.10.0 it agrees the client options before its structured subnegotiations, checks for torn replies, and drives 656 targeted LINEMODE frames |; since 1.11.0 a sixth pass drives the Descent negotiation observer (3,000 visits in split pieces, guard band) and the return resync (invariants 24 / 25)
 | `fuzz/term_wrap.fcyr` | new at 1.10.1: the word wrap — 6,000 adversarial texts (6.1 MB) each wrapped four ways, seven invariants (nothing but whitespace dropped, breaks only at whitespace, no escape sequence split — by its own parser, chunk-size independence, rows within the width, identity when everything fits, no runaway); green plain and `--poison=ab`, in CI and release; 1.12.2 fixed two literal lengths in its debug-only report (the 6.7.18 linter's new check) |
-| `docs/examples/` | **41** smokes (1.13.0: `40-terminal-pacing.py`, the output gate; 1.13.1: `41-cross-board.py`); `run.sh`: both legs green at 1.13.0 on cyrius 6.7.18 (**fork 39/39, poll 39/39** with `--skip 01`); CI runs it per model |
-| `scripts/agnos-smoke.py` | new at 1.12.4, **manual** (not CI): agora on agnos 1.57.14 in QEMU, eight checks (`serve`, `read`, `make-room`, `page` (1.13.0), `bystander`, `dropped`, `descent`, `xreply` (1.13.1: the first that posts, a cross-board reply under two flocks)), 8/8 under KVM at 1.13.1 (6/6 under TCG and KVM at 1.12.4); 1.12.2 fails `bystander`, 1.12.3's Descent write fails `descent`. Needs `../agnos/build/{agnos,rootfs}`, `../gnoboot/build/BOOTX64.EFI`, OVMF, qemu, openssl. Measurements: BENCHMARKS.md § agnos — 1.12.4 |
+| `docs/examples/` | **41** smokes (1.13.0: `40-terminal-pacing.py`, the output gate; 1.13.1: `41-cross-board.py`); at 1.13.3 the fork leg is 27/27 and the poll leg 40/40, with CI's skip lists; CI runs it per model |
+| `scripts/agnos-smoke.py` | new at 1.12.4, **manual** (not CI): agora on an agnos kernel in QEMU, eleven checks since 1.13.3 (`serve`, `read`, `make-room`, `page`, `quiet`, `bystander`, `dropped`, `refused`, `silent`, `descent`, `xreply`). **11/11** on agnos 1.58.2 under KVM at 1.13.3. It measures latency, so run it at normal priority: at `nice 10` on a busy host `bystander` goes red for 1.13.2 as for 1.13.3, and its line says how long QEMU was kept from a CPU. Older builds go red where they should: 1.12.2 at `bystander`, 1.12.3 at `descent`, 1.13.2 at `silent`. Needs `../agnos/build/{agnos,rootfs}`, `../gnoboot/build/BOOTX64.EFI`, OVMF, qemu, openssl. Measurements: BENCHMARKS.md § agnos |
 | `benches/bench_telnet.bcyr` · `bench_term.bcyr` | 5 parser benchmarks · 4 word-wrap benchmarks (1.10.1) — [`BENCHMARKS.md`](../../BENCHMARKS.md) |
 | `benches/serve-bench.py` | accept rate, per-session memory, world lock, reply (`read` with and without replies; 1.9.1 index), unknown-handle login + first-start time (1.9.0) — BENCHMARKS.md § Serve-level baselines |
 | `cyrius audit` | **exit 0** since 1.8.2 — fmt, lint (0 warnings), docs (every function documented), tests, bench — and a CI gate |
-| Tree-wide deferral check | **0** untracked deferrals across `src/*.cyr` at 1.12.3 (1.12.2: 4, all misread prose) — `cyrius lint` takes one file, so loop the tree (CLAUDE.md § Closeout Pass) |
+| Tree-wide deferral check | **0** untracked deferrals across `src/*.cyr` at 1.13.3 — `cyrius lint` takes one file, so loop the tree (CLAUDE.md § Closeout Pass) |
 
 ## In-flight slot
 
-**None.** 1.13.0 and 1.13.1 shipped their slots as planned, closing the 1.13.x arc, and 1.13.2 took a patch slot
-for 1.12.4's agnos throughput follow-up. Next is **1.14.0 — QUEST async PvP**, the first of the 1.14.x door-depth
-arc. See roadmap § 1.14.0. Waiting on agnos: a send window or a blocking `epoll_wait` with `EPOLLOUT` (agnos issue
-2026-10-31) would let the agnos sweep wait on readiness and lift the rest of the throughput gap.
+**None.** 1.13.3 took a patch slot for the toolchain and what it unblocked. Next is **1.14.0 — QUEST async PvP**,
+the first of the 1.14.x door-depth arc. See roadmap § 1.14.0. Waiting on agnos: a send window (roadmap § Blocked).
 
 ## Recent shipped
 
+- **1.13.3** (2026-12-24) — cyrius 6.7.18 → 6.7.24, darshana 1.7.0 → 1.8.1. On agnos ≥ 1.57.18 the poll sweep waits
+  on readiness (`agnos_poll_wait`) and the Descent's connect no longer holds it for ~8 s. The index builds `sync(2)`
+  only what they wrote. A key typed during a pending Descent connect no longer
+  makes either model spin (`descent_events`). `build/agora` 1.23 → 0.58 MB. 293 tests.
 - **1.13.2** (2026-10-31) — agnos: the poll sweep yields (`sched_yield` #44) instead of sleeping while a drain is
   moving bytes (`poll_tx_moving`), so the next segment goes on the ACK's interrupt: `read` 49 → 276–415 KB/s under KVM.
   The kernel's half filed with agnos. 290 tests.
@@ -302,24 +312,24 @@ distribution channel for the rest of AGNOS, at which point downstream verificati
 
 | Dep | Used for | Version | Notes |
 |---|---|---|---|
-| cyrius stdlib | everything | 6.7.18 | 25 named modules (`cyrius.cyml [deps].stdlib`); `lib/` is generated, never committed — since 6.7.18 it has a subdirectory, `lib/unicode/`, which `check-toolchain.sh` compares too |
-| **darshana** | SGR composers + egress sanitizer | **1.7.0** (git dep, frozen v1 API) | `tty_sgr_buf`, `tty_sgr_reset_buf`, `tty_sanitize_buf`; termios / signalfd surface deliberately unused. 1.3.0 → 1.7.0 only added functions agora does not call |
-| **sigil** | Ed25519 + SHA-256 + hex (auth) | 3.13.15 (bundled in the 6.7.18 stdlib) | 3.13.12 moved `hash_file_into`'s 256 KB banked buffer to the stack, so the build no longer warns and agora's static data fell under the compiler's 128 KB advisory |
-| **bayan** | u256 for sigil (agora calls none of it) | 1.11.1 (bundled in the 6.7.18 stdlib) | since cyrius 6.7.13 it includes `lib/unicode/` + `lib/math.cyr`; DCE drops their code but keeps ~307 KB of Unicode-table literals (cyrius issue 2026-10-29; roadmap § Blocked) |
+| cyrius stdlib | everything | 6.7.24 | 25 named modules (`cyrius.cyml [deps].stdlib`); `lib/` is generated, never committed |
+| **darshana** | SGR composers + egress sanitizer | **1.8.1** (git dep, frozen v1 API) | `tty_sgr_buf`, `tty_sgr_reset_buf`, `tty_sanitize_buf`; termios / signalfd surface deliberately unused. 1.7.0 → 1.8.1: the sanitizer takes plain ASCII eight bytes at a time, same output |
+| **sigil** | Ed25519 + SHA-256 + hex (auth) | 3.14.9 (bundled in the 6.7.24 stdlib) | |
+| **bayan** | u256 for sigil (agora calls none of it) | 1.11.7 (bundled in the 6.7.24 stdlib) | its Unicode tables no longer reach the binary |
 | bannermanor | MOTD banners | 1.0.1 | output baked into the MOTD at M2-A; the crate is not a build dep |
 | kii / sankoch | M3 inline images / M4 stored-file deltas | — | gates met, no consumer; nothing in `src/` references them |
-| agnos ext4 WRITE | AGNOS-target storage | in flight upstream | not blocking (ADR 0001) |
+| agnos kernel | the AGNOS target | ≥ 1.57.18 for the readiness wait and the connect that does not block; ≥ 1.57.13 for the no-wait send; older ones keep a fallback for each | the store runs on its ext2 (`scripts/agnos-smoke.py`: `xreply`) |
 
-## Source surface (1.13.1, lines)
+## Source surface (1.13.3, lines)
 
 | File | Lines | Holds |
 |---|---:|---|
-| `src/main.cyr` | 6,968 | argv dispatch + CLI verbs; both serve models (fork / poll; readiness waits, the fork child's signalfd + PDEATHSIG), session pool + context swap; `process_rx` line dispatch + the poll line budget; login flow; send path (`send_buf` / `send_text` / `send_wrapped` / `write_text`) and the output gate (ADR 0034); the deferred greeting; door / chat glue; the Descent as a session state (`descent_begin` / `descent_pump` / `descent_leave`); door save lifecycle; N1 shutdown |
+| `src/main.cyr` | 7,086 | argv dispatch + CLI verbs; both serve models (fork / poll; readiness waits, the fork child's signalfd + PDEATHSIG), session pool + context swap; `process_rx` line dispatch + the poll line budget; login flow; send path (`send_buf` / `send_text` / `send_wrapped` / `write_text`) and the output gate (ADR 0034); the deferred greeting; door / chat glue; the Descent as a session state (`descent_begin` / `descent_pump` / `descent_leave`); door save lifecycle; N1 shutdown |
 | `src/telnet.cyr` | 1,249 | RFC 854 IAC parser (AYT, EC / EL events), RFC 1143 Q-method, NAWS / TERMINAL-TYPE subnegotiation, RFC 1184 LINEMODE server side (MODE + echo hand-off, SLC, FORWARDMASK refused) — only for agreed options; the Descent negotiation observer + return resync (1.11.0) |
 | `src/term.cyr` | 513 | terminal-aware output (ADR 0030): display width (UTF-8, wide / zero-width, TAB stops, escape sequences) and the resumable word-wrap state machine `send_wrapped` drives; page ends, plain terminal types, escape stripping (ADR 0034) |
-| `src/board.cyr` | 2,355 | post storage + RFC-822 headers (PostHeaders ABI), boards, threading + the reply index (ADR 0027) and cross-board references (ADR 0035), policy modes + read gate (ADR 0028) / admins (fail closed; streamed; fingerprint entries), `flock` helpers, the directory workspace (`store_dir_scan`, FIFO-guarded), egress sanitize rule (ADR 0024), raw boards' art whitelist (ADR 0036) |
-| `src/account.cyr` | 797 | fingerprint, handle validation, user dirs, keyfiles, nonce / signature parse, From-header extraction, the register lock, the handle index (ADR 0026) |
-| `src/arena.cyr` | 364 | per-command scratch arena (ADR 0021), the store file primitives: `store_write_atomic`, `store_open` / `store_read_all` / `store_lock_open` / `store_append_locked`, `store_publish` (ADR 0025) |
+| `src/board.cyr` | 2,361 | post storage + RFC-822 headers (PostHeaders ABI), boards, threading + the reply index (ADR 0027) and cross-board references (ADR 0035), policy modes + read gate (ADR 0028) / admins (fail closed; streamed; fingerprint entries), `flock` helpers, the directory workspace (`store_dir_scan`, FIFO-guarded), egress sanitize rule (ADR 0024), raw boards' art whitelist (ADR 0036) |
+| `src/account.cyr` | 799 | fingerprint, handle validation, user dirs, keyfiles, nonce / signature parse, From-header extraction, the register lock, the handle index (ADR 0026) |
+| `src/arena.cyr` | 379 | per-command scratch arena (ADR 0021), the store file primitives: `store_write_atomic`, `store_open` / `store_read_all` / `store_lock_open` / `store_append_locked`, `store_publish` (ADR 0025) |
 | `src/door.cyr` | 924 | door framework (ADR 0009): PRNG, saves (+ remove / quarantine / play lock), world transactions, leaderboards, `emit_*` render, descriptor registry (ADR 0020), `DD_FREE` (ADR 0022), the daily ration (ADR 0032) |
 | `src/smuggler.cyr` · `src/port_authority.cyr` · `src/handler.cyr` | 1,355 · 1,703 · 1,456 | the three 1.1.0 doors + their 1.2.0 Universe layers |
 | `src/quest.cyr` · `src/olympiad.cyr` · `src/ashes.cyr` | 953 · 1,431 · 1,486 | QUEST (LORD homage), Olympiad (`compete()` + four event descriptors, the market), Ashes of Empire (async shared-world strategy; ages) |
@@ -327,8 +337,8 @@ distribution channel for the rest of AGNOS, at which point downstream verificati
 | `src/wager.cyr` | 566 | shared wagering primitive (ADR 0013) + provably fair draws, the audit record (ADR 0033) |
 | `src/chat.cyr` | 451 | chat area ring transcript (ADR 0011) |
 | `src/eliza.cyr` · `src/parry.cyr` · `src/jabberwacky.cyr` | 911 · 529 · 565 | the three chatbots (ADR 0012, 0015) |
-| `src/descent.cyr` | 300 | Descent MUD gateway (ADR 0017 / 0031): endpoint parsing + non-blocking dial / connect check / one read / one write — the pump lives in `main.cyr` |
-| `tests/agora.tcyr` · `tests/serve.tcyr` | 8,634 · 1,935 | the module suite · the serve-layer suite (includes `main.cyr`) |
+| `src/descent.cyr` | 322 | Descent MUD gateway (ADR 0017 / 0031): endpoint parsing + non-blocking dial / connect check / one read / one write — the pump lives in `main.cyr` |
+| `tests/agora.tcyr` · `tests/serve.tcyr` | 8,683 · 2,168 | the module suite · the serve-layer suite (includes `main.cyr`) |
 
 ## Cross-references
 

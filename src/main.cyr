@@ -2981,16 +2981,17 @@ fn render_motd(buf): i64 {
 # ============================================================================
 # 1.6.0 — single-process session-multiplex (poll) serve model.
 #
-# The fork path (Linux only — agnos has no fork and always polls) serves each
+# The fork path (Linux only; agora always polls on agnos) serves each
 # connection in its own process. serve_poll multiplexes N connections in ONE process via a
 # pre-allocated session POOL (no per-conn alloc/free): each slot is a heap struct
 # snapshotting every per-connection global + a non-blocking tx queue. The operator
-# picks the model at runtime with AGORA_SERVE={fork,poll}; agnos has no fork so it
-# always polls. Door games / dispatch are untouched (ADR 0009: pure state
-# machines) — the loop swaps the active session's deep state into the g_* session
-# globals around each dispatch (sess_load/sess_save), so session_execute /
-# door_feed_line / chat_* see exactly the globals they always have. The shallow
-# parse state (ts/line/mode/…) rides in process_rx's locals, loaded from the slot.
+# picks the model at runtime with AGORA_SERVE={fork,poll}, except on agnos, which
+# had no fork until 1.56.54 and always polls. Door games / dispatch are untouched
+# (ADR 0009: pure state machines) — the loop swaps the active session's deep state
+# into the g_* session globals around each dispatch (sess_load/sess_save), so
+# session_execute / door_feed_line / chat_* see exactly the globals they always
+# have. The shallow parse state (ts/line/mode/…) rides in process_rx's locals,
+# loaded from the slot.
 # ============================================================================
 
 enum ServeMode {
@@ -3367,7 +3368,7 @@ fn sess_save(s): i64 {
 }
 
 # Serve model from AGORA_SERVE: `fork` or `poll`. Default: fork on Linux
-# (classic/back-compat), poll on agnos (its only concurrent option; no fork).
+# (classic/back-compat), poll on agnos, the only model agora has there (ADR 0023).
 #
 # 1.11.0 (ADR 0031) — anything else is REJECTED (returns -1; `agora serve` exits
 # 2 before binding). `epoll` used to be accepted and silently mean `poll`, and a
@@ -3386,7 +3387,7 @@ fn serve_mode_from_env(): i64 {
     if (streq(e, "poll") == 1)  { return SERVE_POLL; }
     if (streq(e, "fork") == 1) {
         #ifdef CYRIUS_TARGET_AGNOS
-        return SERVE_POLL;   # agnos has no fork; honor "single-process" intent via poll
+        return SERVE_POLL;   # agora always polls on agnos: it has no fork path for it
         #endif
         #ifndef CYRIUS_TARGET_AGNOS
         return SERVE_FORK;
@@ -3800,14 +3801,13 @@ var g_tx_progress_ms = 0;
 
 # 1 when the poll sweep should yield rather than sleep (agnos, 1.13.2): a session
 # has output the gate releases and some drain sent bytes in the last TX_MOVING_MS.
+# Since 1.13.3 only a kernel without a readiness wait (agnos before 1.57.18) gets
+# here: agnos_poll_wait does this job on a newer one.
 #
 # Why. The agnos kernel keeps ONE segment in flight per connection and sends the
-# next only once the last is ACKed (net_tcp.cyr, tcp_send_ex), and agnos has no
-# readiness wait for "writable" — its epoll_wait is a poll, readable only, eight
-# watches. Filed with agnos, asking for a send window or a real wait:
-#   docs/development/issues/2026-10-31-tcp-send-keeps-one-segment-in-flight.md
-# So a no-wait drain
-# (1.12.3) moves one segment per sweep, and a sweep that sleeps POLL_MS (~30 ms
+# next only once the last is ACKed (net_tcp.cyr, tcp_send_ex), and such a kernel
+# cannot say when that is: its epoll_wait is a poll, readable only. So a no-wait
+# drain (1.12.3) moves one segment per sweep, and a sweep that sleeps POLL_MS (~30 ms
 # with the tick) capped a single reader at 48 KB/s under KVM (1.12.4). A yield
 # parks the CPU until the next interrupt, and the ACK that frees the next segment
 # is a NIC interrupt, so the sweep comes back when there is something to send.
@@ -3886,8 +3886,9 @@ fn session_drain(s): i64 {
 # while it did: a non-reading client stalled a bystander for 23.8 s. Since 1.13.2
 # the agnos sweep yields instead of sleeping while output is moving
 # (poll_tx_moving), so the next segment goes on the ACK's interrupt: 276-415 KB/s
-# for that read under KVM. The rest of the gap is the kernel's (one segment in flight,
-# no wait for "writable"), filed with agnos. A kernel
+# for that read under KVM. Since 1.13.3 the sweep waits for that ACK as an event
+# (agnos_poll_wait, agnos 1.57.18): the numbers are in BENCHMARKS.md. What is left
+# of the gap is the kernel's one segment in flight, filed with agnos. A kernel
 # without #109 keeps the 1.7.0 bound exactly: one #48 per drain. Whether #109
 # exists is the stdlib's own probe (`_agnos_sock_send_left`, cached in
 # `_agnos_sdl_ok` and shared with every `sys_write` to a socket);
@@ -3958,9 +3959,8 @@ fn session_drain_wait(s, wait_us): i64 {
         if (n > 0) { g_tx_progress_ms = clock_now_ms(); }   # 1.13.2 — poll_tx_moving
         # agnos only: send again only after a NO-WAIT #109. A #48 (a kernel before
         # 1.57.13) or a ceilinged #109 has had its one send; yield to the sweep.
-        # `continue` re-tests the loop guard, so the flag+continue idiom is
-        # required here — `break` is unreliable in a while body that declares
-        # `var` (CLAUDE.md § Cyrius Conventions).
+        # `continue` re-tests the loop guard: this tree's way out of a while
+        # (CLAUDE.md § Cyrius Conventions).
         #ifdef CYRIUS_TARGET_AGNOS
         if (tx_off < tx_len) {
             if (_agnos_sdl_ok != 1) { done = 1; rc = 1; continue; }
@@ -4175,23 +4175,41 @@ fn descent_pump(s, crd, mrd): i64 {
     return 0;
 }
 
-# The fork child's wait during a visit: poll(2) on the client socket (unless the
-# MUD still owes us a write) and the MUD socket (for writes too while connecting
-# or holding client bytes), up to a second, then one pump. Returns as the pump.
+# What a visit waits for: returns the client socket's events (0 = do not wait on
+# it) and stores the MUD socket's in *mevp. Both serve models ask here (1.13.3;
+# each had its own copy before), because the rule is descent_pump's: a socket is
+# waited on only for what the next pump will do with it, or the wait returns at
+# once, and again, for as long as that socket stays ready.
+#   - The client is read only when the MUD holds none of its bytes, and not at all
+#     while the connect is under way: the pump returns before it gets there. Until
+#     1.13.3 the client was listed during the connect, so one key typed then kept
+#     the server running flat out until the connect ended, up to 4 s.
+#   - The MUD is read only while the client's queue has room for a whole read, and
+#     waited on for writing while it is owed bytes or its connect is under way.
+fn descent_events(s, mevp): i64 {
+    var ev = POLL_IN;
+    var mev = 0;
+    if (descent_tx_room(s) >= DESCENT_PROXY_BUF) { mev = POLL_IN; }
+    if (load64(s + SESS_RX_OFF) < load64(s + SESS_RX_LEN)) { ev = 0; mev = mev | POLL_OUT; }
+    if (load64(s + SESS_DESC_PHASE) == DESC_CONNECTING) { ev = 0; mev = mev | POLL_OUT; }
+    store64(mevp, mev);
+    return ev;
+}
+
+# The fork child's wait during a visit: poll(2) on the sockets descent_events
+# names and the child's signalfd, up to a second, then one pump. Returns as the
+# pump.
 fn descent_fork_step(s): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return descent_pump(s, 1, 1);    # no fork on agnos; and 7 is SYS_OPEN there, not poll
+    return descent_pump(s, 1, 1);    # not used on agnos (poll only); and 7 is SYS_OPEN there
     #endif
     var pfds[24];
     var nf = 0;
     var ci = 0 - 1;
-    var pend = 0;
-    if (load64(s + SESS_RX_OFF) < load64(s + SESS_RX_LEN)) { pend = 1; }
-    if (pend == 0) { ci = nf; nf = poll_fd_put(&pfds, nf, load64(s + SESS_FD), POLL_IN); }
-    var mev = POLL_IN;
-    if (pend == 1) { mev = mev | POLL_OUT; }
-    if (load64(s + SESS_DESC_PHASE) == DESC_CONNECTING) { mev = mev | POLL_OUT; }
-    nf = poll_fd_put(&pfds, nf, load64(s + SESS_MUD_FD), mev);
+    var mevp[8];
+    var ev = descent_events(s, &mevp);
+    if (ev != 0) { ci = nf; nf = poll_fd_put(&pfds, nf, load64(s + SESS_FD), ev); }
+    nf = poll_fd_put(&pfds, nf, load64(s + SESS_MUD_FD), load64(&mevp));
     var si = 0 - 1;
     if (g_child_sigfd >= 0) { si = nf; nf = poll_fd_put(&pfds, nf, g_child_sigfd, POLL_IN); }
     syscall(7, &pfds, nf, POLL_WAIT_MAX_MS);
@@ -4266,9 +4284,9 @@ enum StoreLimit {
 
 enum PollRuntime {
     POLL_LINE_BUDGET = 1;      # 1.8.1 (H2) — counted lines per session per sweep
-    POLL_MS      = 20;         # sweep cadence on agnos (no poll(2)); Linux waits on readiness
+    POLL_MS      = 20;         # sweep cadence on agnos before 1.57.18; every other sweep waits on readiness
     POLL_WAIT_MAX_MS = 1000;   # 1.11.0 — the longest readiness wait (timers are re-checked)
-    TX_MOVING_MS = 100;        # 1.13.2 — agnos: a drain that sent within this long keeps the sweep yielding
+    TX_MOVING_MS = 100;        # 1.13.2 — agnos before 1.57.18: a drain that sent this lately keeps the sweep yielding
     POLL_FDS_MAX = 130;        # 1.11.0 — listener + signalfd + a client and a MUD socket per slot
     POLL_IN      = 1;          # poll(2) events (Linux / macOS, cross-arch identical)
     POLL_OUT     = 4;
@@ -4316,8 +4334,9 @@ enum PollRuntime {
 #     survives fork AND execve) is handled by `shutdown_signals_child_reset`,
 #     the first call in every fork child. agora never execs, and the SIGPIPE
 #     SIG_IGN that children inherit across fork is wanted (they write sockets).
-# Re-checked at 1.12.2 (darshana 1.3.0 → 1.7.0): the signalfd trio's bodies are
-# unchanged, so all of the above still holds.
+# Re-checked at 1.12.2 (darshana 1.7.0: the trio's bodies are unchanged) and at
+# 1.13.3 (1.8.1: the open has one body for both targets now, which still blocks on
+# AGNOS), so all of the above still holds.
 
 enum ShutdownSig {
     SIGINFO_BYTES  = 128;     # sizeof(struct signalfd_siginfo) — one read record
@@ -4461,7 +4480,7 @@ fn fork_child_arm(sigfd, ppid): i64 {
 # SO_RCVTIMEO timeout woke it; a signal could only kill it.
 fn fork_child_wait(s): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    return 1;                    # no fork on agnos; and 7 is SYS_OPEN there, not poll
+    return 1;                    # not used on agnos (poll only); and 7 is SYS_OPEN there
     #endif
     var pfds[16];
     var nf = poll_fd_put(&pfds, 0, load64(s + SESS_FD), POLL_IN);
@@ -4541,27 +4560,22 @@ fn serve_poll_shutdown(sfd, sigfd): i64 {
     return 0;
 }
 
-# 1.11.0 (ADR 0031) — the poll model's wait: one poll(2) over the listener, the
-# shutdown signalfd and every live session's socket (POLLIN, plus POLLOUT while
-# its tx queue holds bytes the socket would not take), with a timeout of the
-# next timer due — a chat session's live-tail tick or a session's idle reap — at
-# most POLL_WAIT_MAX_MS. Until 1.11.0 the loop slept a fixed 20 ms per sweep: at
-# most 50 sequential accepts a second, and 0-20 ms added to every command. The
-# array is rebuilt each time (at most 2 + 2 x MAX_SESS entries, 8 bytes each):
-# sessions come and go and change mode, and a rebuild needs no bookkeeping.
-# What woke us does not matter: the sweep looks at everything anyway. Linux /
-# macOS only — poll(2) is raw `syscall(7, …)` (no stdlib wrapper), as in the
-# fork accept loop; agnos has none.
-fn serve_poll_wait(sfd, sigfd): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    sys_sleep_ms(POLL_MS);       # never called there (serve_poll paces agnos itself); 7 is SYS_OPEN on agnos
-    return 0;
-    #endif
-    if (g_poll_fds == 0) { g_poll_fds = alloc(POLL_FDS_MAX * 8); }
-    var fds = g_poll_fds;
+# 1.11.0 (ADR 0031) — what the poll model waits for: the listener, the shutdown
+# signalfd and every live session's socket (POLLIN, plus POLLOUT while its tx
+# queue holds bytes the socket would not take), and for how long: the next timer
+# due — a chat session's live-tail tick or a session's idle reap — at most
+# POLL_WAIT_MAX_MS. Until 1.11.0 the loop slept a fixed 20 ms per sweep: at most
+# 50 sequential accepts a second, and 0-20 ms added to every command. The list is
+# rebuilt each time (at most 2 + 2 x MAX_SESS entries, 8 bytes each): sessions
+# come and go and change mode, and a rebuild needs no bookkeeping. What woke us
+# does not matter: the sweep looks at everything anyway.
+#
+# Fills `fds` (POLL_FDS_MAX pollfds) and *waitp (ms); returns the entries used.
+# The listener is always the first. Split from serve_poll_wait at 1.13.3, when
+# agnos started to wait for the same list.
+fn serve_poll_fds(fds, sfd, sigfd, now, waitp): i64 {
     var nf = poll_fd_put(fds, 0, sfd, POLL_IN);
     if (sigfd >= 0) { nf = poll_fd_put(fds, nf, sigfd, POLL_IN); }
-    var now = clock_now_ms();
     var wait = POLL_WAIT_MAX_MS;
     var i = 0;
     while (i < MAX_SESS) {
@@ -4574,20 +4588,14 @@ fn serve_poll_wait(sfd, sigfd): i64 {
                 due = CHAT_TICK_MS - (now - load64(s + SESS_CHAT_TICK_MS));
             }
             if (mode == MODE_DESCENT) {
-                # The client is read only when the MUD holds none of its bytes,
-                # and the MUD only while the client's queue has room — waiting
-                # on a socket the pump will not read would spin.
-                var pend = 0;
-                if (load64(s + SESS_RX_OFF) < load64(s + SESS_RX_LEN)) { pend = 1; ev = 0; }
-                var mev = 0;
-                if (descent_tx_room(s) >= DESCENT_PROXY_BUF) { mev = POLL_IN; }
-                if (pend == 1) { mev = mev | POLL_OUT; }
+                var mevp[8];
+                ev = descent_events(s, &mevp);
+                var mev = load64(&mevp);
+                if (mev != 0) { nf = poll_fd_put(fds, nf, load64(s + SESS_MUD_FD), mev); }
                 due = POLL_WAIT_MAX_MS;
                 if (load64(s + SESS_DESC_PHASE) == DESC_CONNECTING) {
-                    mev = mev | POLL_OUT;
                     due = load64(s + SESS_DESC_DEADLINE) - now;
                 }
-                if (mev != 0) { nf = poll_fd_put(fds, nf, load64(s + SESS_MUD_FD), mev); }
             }
             # 1.13.0 (ADR 0034) — POLLOUT only for bytes the gate releases: a held
             # queue on a writable socket would wake the wait at once, forever.
@@ -4599,9 +4607,80 @@ fn serve_poll_wait(sfd, sigfd): i64 {
         i = i + 1;
     }
     if (wait < 0) { wait = 0; }
-    syscall(7, fds, nf, wait);
+    store64(waitp, wait);
+    return nf;
+}
+
+# The poll model's wait, for serve_poll_fds' list. Linux / macOS: one poll(2), raw
+# `syscall(7, …)` as in the fork accept loop. agnos (7 is SYS_OPEN there): its
+# epoll_wait, agnos_poll_wait. On a kernel without that wait the agnos sweep is
+# paced as before 1.13.3: it yields while output is moving (poll_tx_moving),
+# because a yield parks the CPU until the next interrupt and the peer's ACK is
+# one, and otherwise sleeps POLL_MS.
+fn serve_poll_wait(sfd, sigfd): i64 {
+    if (g_poll_fds == 0) { g_poll_fds = alloc(POLL_FDS_MAX * 8); }
+    var wp[8];
+    var nf = serve_poll_fds(g_poll_fds, sfd, sigfd, clock_now_ms(), &wp);
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (agnos_poll_wait(g_poll_fds, nf, load64(&wp)) == 1) { return 0; }
+    if (poll_tx_moving(clock_now_ms()) == 1) { sys_sched_yield(); }
+    else { sys_sleep_ms(POLL_MS); }
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    syscall(7, g_poll_fds, nf, load64(&wp));
+    #endif
     return 0;
 }
+
+#ifdef CYRIUS_TARGET_AGNOS
+# 1.13.3 — the sweep's epoll instance. One for the process's life: the watches are
+# replaced at every wait, the instance never is.
+var g_ep_fd = 0 - 1;
+
+# poll(2)'s wait on agnos (1.13.3): sleep until one of the `nf` pollfds at `fds` is
+# ready or `wait` ms have passed. Returns 1 if it waited, 0 if it could not, and
+# the caller paces the sweep itself.
+#
+# agnos 1.57.17 made epoll_wait #21 a real wait and gave epoll_ctl #20 a SET with
+# POLLOUT, which is ready when no segment of the conn is waiting for its ACK: when
+# the next no-wait send (session_drain_wait) will go. Until then the sweep could
+# only sleep or yield. Asked for by agora:
+#   agnos docs/development/issues/archived/2026-10-31-tcp-send-keeps-one-segment-in-flight.md
+# The event bits are poll(2)'s. Every watch is dropped (#20's op 2) and set again,
+# as the poll(2) list is rebuilt, so a conn id the kernel has given to another
+# session, or a socket the sweep no longer reads, leaves nothing behind.
+#
+# ⚠ The kernel is asked by `sys_power_source` #114 (agnos 1.57.18), never by the SET:
+# a kernel before 1.57.17 answers 0 to a SET and watches nothing, so the wait would
+# sleep through every key. A refused SET on a kernel that has it means that conn is
+# gone: this one sweep is paced instead, and the next closes the session. -4 (a
+# signal came) is a wait.
+fn agnos_poll_wait(fds, nf, wait): i64 {
+    if (sys_power_source() < 0) { return 0; }
+    if (g_ep_fd < 0) { g_ep_fd = sys_epoll_create(); }
+    if (g_ep_fd < 0) { return 0; }
+    sys_epoll_ctl(g_ep_fd, 2, 0);
+    var i = 0;
+    while (i < nf) {
+        var p = fds + i * 8;
+        if (sys_epoll_set(g_ep_fd, agnos_ep_target(load32(p)), load16(p + 4)) != 0) { return 0; }
+        i = i + 1;
+    }
+    var rec[16];                     # one record, 12 bytes; which one does not matter
+    if (sys_epoll_wait(g_ep_fd, &rec, 1, wait) == (0 - 1)) { return 0; }
+    return 1;
+}
+
+# The epoll target of `fd` on agnos. A TCP socket is a handle of the stdlib's over
+# a kernel conn or listener id, which the kernel watches as EP_TCP | id; anything
+# else (the signalfd) is a kernel fd and names itself.
+fn agnos_ep_target(fd): i64 {
+    var id = _agnos_fd_conn(fd);
+    if (id < 0) { id = _agnos_fd_listen(fd); }
+    if (id >= 0) { return EP_TCP | id; }
+    return fd;
+}
+#endif
 
 # Append one pollfd { i32 fd; i16 events; i16 revents } at index `n`; returns n + 1.
 fn poll_fd_put(fds, n, fd, ev): i64 {
@@ -4616,8 +4695,7 @@ fn poll_fd_put(fds, n, fd, ev): i64 {
 # sweep drains pending accepts (non-blocking), then services every active slot —
 # non-blocking recv → process_rx → non-blocking tx drain — swapping the active
 # session's deep globals in/out (sess_load/sess_save) around each. Never blocks on
-# any one client. agnos paces with sys_sleep_ms; Linux with the portable sleep_ms
-# over O_NONBLOCK sockets (epoll is a later optimization).
+# any one client. Between sweeps it waits until something is ready (serve_poll_wait).
 fn serve_poll(sfd): i64 {
     session_pool_init();
     if (g_door_registry == 0) { door_registry_init(); }
@@ -4758,21 +4836,9 @@ fn serve_poll(sfd): i64 {
         # 4) wait for the next thing to do — but not while a session has a parked
         # remainder (1.8.1, H2): the budget is for fairness between sessions,
         # not a rate limit, so a lone scripted client still runs at full speed.
-        # 1.11.0 (ADR 0031) — on Linux a readiness wait (serve_poll_wait), not a
-        # fixed 20 ms sleep; agnos has no poll(2) and keeps the paced sweep.
-        # 1.13.2 — on agnos, while output is moving the sweep YIELDS instead
-        # (poll_tx_moving): a yield parks the CPU until the next interrupt, and the
-        # peer's ACK is one, so the next segment goes when the last is taken
-        # instead of at the next 20 ms sleep's end.
-        if (parked == 0) {
-            #ifdef CYRIUS_TARGET_AGNOS
-            if (poll_tx_moving(clock_now_ms()) == 1) { sys_sched_yield(); }
-            else { sys_sleep_ms(POLL_MS); }
-            #endif
-            #ifndef CYRIUS_TARGET_AGNOS
-            serve_poll_wait(sfd, sigfd);
-            #endif
-        }
+        # 1.11.0 (ADR 0031) — a readiness wait (serve_poll_wait), not a fixed 20 ms
+        # sleep; on agnos since 1.13.3.
+        if (parked == 0) { serve_poll_wait(sfd, sigfd); }
     }
     return serve_poll_shutdown(sfd, sigfd);
 }
@@ -5552,7 +5618,7 @@ fn cmd_serve_on(port): i64 {
     # proxy). A peer that closes mid-write makes the kernel raise SIGPIPE, whose
     # DEFAULT disposition terminates the process — no error return, no cleanup.
     # Under fork that cost one child; under the 1.6.0 poll multiplex it costs the
-    # whole 64-session server, and poll is the ONLY model on agnos (no fork). That
+    # whole 64-session server, and poll is the ONLY model agora has on agnos. That
     # is an unauthenticated remote kill from a client that just disconnects rudely.
     #
     # SIG_IGN converts it into an EPIPE (-32) return, which BOTH write paths
@@ -5675,7 +5741,7 @@ fn cmd_serve_on(port): i64 {
         println("agora serve: door ration = off (--door-days 0)");
     }
 
-    # 1.6.0: pick the serve model. agnos always polls (no fork); Linux honors
+    # 1.6.0: pick the serve model. agora always polls on agnos; Linux honors
     # AGORA_SERVE ({fork,poll}), default fork (classic per-connection isolation).
     if (g_serve_mode == SERVE_POLL) {
         println("agora serve: model = poll (single-process multiplex)");
@@ -5691,10 +5757,10 @@ fn cmd_serve_on(port): i64 {
     # never. The parent therefore waits on BOTH fds with poll(2) and only calls
     # accept once the listener is actually readable.
     #
-    # poll(2) is a raw `syscall(7)` because the stdlib exposes no wrapper (only
-    # epoll) — the same call, with the same 8-byte pollfd layout, that
-    # serve_poll_wait, the Descent's connect check and `lib/net.cyr`'s
-    # `net_connect_sa_nb` make. It is
+    # poll(2) is a raw `syscall(7)`: of the stdlib's two wrappers, `fd_wait_ready`
+    # takes one fd and `sys_ppoll` declines on macOS. It is the same call, with the
+    # same 8-byte pollfd layout, that serve_poll_wait and the Descent's connect
+    # check make. It is
     # safe unguarded *here* only because this whole loop is fork-mode, which is
     # Linux-only: `serve_mode_from_env` returns SERVE_POLL on every agnos path.
     # The guard is kept anyway — 1.6.2 had to fix exactly this call being

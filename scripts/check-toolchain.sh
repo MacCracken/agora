@@ -53,8 +53,9 @@ if [ "$NOREPO" -eq 0 ]; then
     grep -q 'tree-matches-tag: yes' "$SNAP/SOURCE_COMMIT" 2>/dev/null \
         || bad "SOURCE_COMMIT does not attest 'tree-matches-tag: yes' (built from a dirty tree?)"
     n=0
-    # Recursive (1.12.2): cyrius 6.7.18's stdlib has a subdirectory, lib/unicode/ (bayan
-    # 1.11.1 includes it), which a `lib/*.cyr` glob never saw.
+    # Recursive (1.12.2): the stdlib has a subdirectory, lib/unicode/, which a `lib/*.cyr`
+    # glob never saw. (On the 6.7.18 pin bayan included it, so agora's own lib/ held a copy
+    # too; on 6.7.24 it does not.)
     while IFS= read -r b; do
         f="$SNAP/lib/$b"
         if ! git -C "$REPO" cat-file -e "$PIN:lib/$b" 2>/dev/null; then

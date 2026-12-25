@@ -2,11 +2,11 @@
 
 > Telnet-served BBS for AGNOS. Posts, messages, file-share. Cyrius-native.
 
-**Status**: **v1.8.1 — 2026-10-12** — a code audit and repair cut, no new features ([audit](docs/audit/2026-10-12-audit-1.8.1.md): 3 HIGH, 12 MEDIUM, 26 LOW, all fixed). The headline repairs: one anonymous client can no longer stall or exhaust a poll server (a per-sweep command budget; directory listings and login scans no longer leak), board `.policy` / `.admins` fail closed, a dropped connection saves door progress (so it can't be used to undo losses), and damaged saves can't corrupt memory. v1.8.0 (same day) sanitizes every stored string at egress ([ADR 0024](docs/adr/0024-egress-text-sanitization.md)). Toolchain cyrius 6.7.9, darshana 1.3.0.
+**Status**: stable since v1.0.0. The current release is in [`VERSION`](VERSION); its toolchain, binary size, test counts and in-flight work are in [`docs/development/state.md`](docs/development/state.md).
 
 Built on **v1.0.0** (2026-05-23, iron-validated on archaemenid): a multi-user, multi-board threaded BBS with sigil-backed Ed25519 challenge/response auth, per-board posting policy, and full RFC 854 / 1143 / 1073 / 1091 / 1184 conformance — since extended with door games, a persistent shared universe, a live chat area with three chatbots, a casino, a war-game, a code-breaking door, a gateway into the sibling Yeoman's Descent MUD, an AGNOS target, and a single-process poll multiplex.
 
-**This paragraph deliberately does not narrate the release history** — it used to, and rotted fourteen releases deep. Per-tag detail is in [`CHANGELOG.md`](CHANGELOG.md); the live snapshot (version, binary size, test count, in-flight work) is [`docs/development/state.md`](docs/development/state.md); doc currency is [`docs/doc-health.md`](docs/doc-health.md); what is next is [`docs/development/roadmap.md`](docs/development/roadmap.md).
+**This paragraph deliberately does not narrate the release history** — it used to, and rotted fourteen releases deep. Per-tag detail is in [`CHANGELOG.md`](CHANGELOG.md); doc currency is [`docs/doc-health.md`](docs/doc-health.md); what is next is [`docs/development/roadmap.md`](docs/development/roadmap.md).
 
 ## Etymology
 
@@ -32,12 +32,12 @@ cyrius build src/main.cyr build/agora
 ./build/agora serve 2323     # telnet on localhost:2323
 ```
 
-End-to-end walkthrough in [`docs/guides/getting-started.md`](docs/guides/getting-started.md); runnable examples in [`docs/examples/`](docs/examples/) (01–37; run them all with `docs/examples/run.sh`). Cyrius toolchain pinned in `cyrius.cyml` (`[package].cyrius`).
+End-to-end walkthrough in [`docs/guides/getting-started.md`](docs/guides/getting-started.md); runnable examples in [`docs/examples/`](docs/examples/) (run them all with `docs/examples/run.sh`). Cyrius toolchain pinned in `cyrius.cyml` (`[package].cyrius`).
 
 ## Architecture
 
 ```
-agora binary (~874 KB static ELF at 1.3.7)
+agora binary (static ELF; size in docs/development/state.md)
 ├── src/main.cyr            argv dispatch + telnet handle_client + session helpers
 │                           + login flow + CLI keygen/register/whoami
 │                           + dual serve model (ADR 0023): fork-per-accept
@@ -93,9 +93,9 @@ Stdlib consumed: net + io + fs + str + vec + alloc + sigil + freelist + bayan + 
 - [`docs/adr/`](docs/adr/) — architecture decision records (why we chose X over Y).
 - [`docs/architecture/`](docs/architecture/) — non-obvious invariants the code relies on.
 - [`docs/guides/`](docs/guides/) — task-oriented how-tos (`getting-started.md` first).
-- [`docs/examples/`](docs/examples/) — thirty-nine runnable smoke scripts (and `run.sh`, which runs them under both serve models) covering build / auth / concurrency / policy / door games / Universe / leaderboards / chat (`11-chat.sh`) / Eliza (`12-eliza.sh`) / PARRY (`13-parry.sh`) / QUEST (`14-quest.sh`) / Jabberwacky (`15-jabberwacky.sh`) / casino (`16-casino.sh`) / Olympiad (`17-olympiad.sh`) / Ashes of Empire (`18-ashes.sh`, `19-ashes-concurrency.sh`) / the Descent MUD gateway (`20-descent.sh`, `24-descent-serve-models.sh`) / decode (`21-decode.sh`) / the Handler decrypt lever (`22-handler-decrypt.sh`) / SIGPIPE survival (`23-sigpipe-survival.py`) / door-state churn (`25-door-state-churn.py`) / IAC + idle (`26-iac-and-idle.py`) / audit LOWs (`27-audit-lows.py`) / clean shutdown (`28-clean-shutdown.py`) / egress sanitizing (`29-egress-sanitize.py`) / the 1.8.1 audit repairs (`30-audit-1.8.1.py`) / the slow-reader close path (`31-slow-reader.py`) / store hardening (`32-store-hardening.py`) / the reply index (`33-reply-index.py`) / board policy (`34-board-policy.py`) / telnet conformance (`35-telnet-conformance.py`) / terminal width (`36-terminal-width.py`) / the Descent as a session state (`37-descent-state.py`) / the 1.12.0 door content — the daily ration, Ashes ages, Decode words, Olympiad events (`38-door-content.py`) / provably fair wagers and the audit trail (`39-provably-fair.py`).
+- [`docs/examples/`](docs/examples/) — runnable smoke scripts (and `run.sh`, which runs them under both serve models) covering build / auth / concurrency / policy / door games / Universe / leaderboards / chat (`11-chat.sh`) / Eliza (`12-eliza.sh`) / PARRY (`13-parry.sh`) / QUEST (`14-quest.sh`) / Jabberwacky (`15-jabberwacky.sh`) / casino (`16-casino.sh`) / Olympiad (`17-olympiad.sh`) / Ashes of Empire (`18-ashes.sh`, `19-ashes-concurrency.sh`) / the Descent MUD gateway (`20-descent.sh`, `24-descent-serve-models.sh`) / decode (`21-decode.sh`) / the Handler decrypt lever (`22-handler-decrypt.sh`) / SIGPIPE survival (`23-sigpipe-survival.py`) / door-state churn (`25-door-state-churn.py`) / IAC + idle (`26-iac-and-idle.py`) / audit LOWs (`27-audit-lows.py`) / clean shutdown (`28-clean-shutdown.py`) / egress sanitizing (`29-egress-sanitize.py`) / the 1.8.1 audit repairs (`30-audit-1.8.1.py`) / the slow-reader close path (`31-slow-reader.py`) / store hardening (`32-store-hardening.py`) / the reply index (`33-reply-index.py`) / board policy (`34-board-policy.py`) / telnet conformance (`35-telnet-conformance.py`) / terminal width (`36-terminal-width.py`) / the Descent as a session state (`37-descent-state.py`) / the 1.12.0 door content — the daily ration, Ashes ages, Decode words, Olympiad events (`38-door-content.py`) / provably fair wagers and the audit trail (`39-provably-fair.py`) / the output gate, `--More--` and the teletype (`40-terminal-pacing.py`) / cross-board replies and raw boards (`41-cross-board.py`).
 - [`BENCHMARKS.md`](BENCHMARKS.md) — telnet-parser baseline (~9 ns/byte hot path, unchanged across every release since M1-close).
-- [`fuzz/`](fuzz/) — the IAC-parser fuzz harness (`cyrius fuzz`), run by CI and at release.
+- [`fuzz/`](fuzz/) — two fuzz harnesses (`cyrius fuzz`), the IAC parser and the word wrap, run by CI and at release.
 - [`CHANGELOG.md`](CHANGELOG.md) — per-tag chronology.
 - [`CLAUDE.md`](CLAUDE.md) — durable rules for agent sessions.
 

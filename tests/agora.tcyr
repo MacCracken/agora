@@ -8331,6 +8331,54 @@ fn t267_art_csi(): i64 {
     return 0;
 }
 
+# t268 — 1.13.3: the index builds sync(2) only for files they wrote. sync waits for
+# every filesystem of the machine, and `serve` runs the builds before it listens: a
+# store with nothing to index must not wait for other programs' data. A user, a
+# reply on the board and a reply from another board each still cost one.
+fn t268_index_sync_only_when_written(): i64 {
+    var name = "t268_index_sync_only_when_written";
+    var root = "/tmp/agora-t268-store";
+    t_rmtree(root);
+    board_ensure(root, "pub");
+    board_ensure(root, "tech");
+    t266_post(root, "tech", 1, 0);
+    var users = alloc(PATH_MAX_BYTES);
+    build_users_dir(root, users);
+    store_ensure(users);
+    var c0 = g_store_syncs;
+    account_index_prepare(root);
+    reply_index_prepare(root);
+    if (reply_index_complete(root, "tech") != 1) { test_fail(name, "tech not indexed"); return 1; }
+    if (g_store_syncs != c0)                     { test_fail(name, "synced with nothing written"); return 1; }
+    var mk = alloc(PATH_MAX_BYTES);
+    account_index_file(root, ".complete", mk);
+    if (store_name_exists(mk) != 1)              { test_fail(name, "no users: index not complete"); return 1; }
+    # One user.
+    xunlink(mk);
+    var fp = alloc(ACCOUNT_FP_BUF_BYTES);
+    t236_user(root, 31, "zax", fp);
+    account_index_prepare(root);
+    if (g_store_syncs != c0 + 1)                 { test_fail(name, "a claim was not synced"); return 1; }
+    # Its claim is there, but a build that died before its sync may have left it.
+    xunlink(mk);
+    account_index_prepare(root);
+    if (g_store_syncs != c0 + 2)                 { test_fail(name, "an older build's claim was not synced"); return 1; }
+    # A reply on the same board, then one from another.
+    t266_post(root, "tech", 2, "1");
+    reply_index_marker(root, "tech", mk);
+    xunlink(mk);
+    reply_index_prepare(root);
+    if (g_store_syncs != c0 + 3)                 { test_fail(name, "a reply's record was not synced"); return 1; }
+    t266_post(root, "tech", 2, 0);
+    t266_post(root, "pub", 1, "tech/1");
+    xunlink(mk);
+    reply_index_prepare(root);
+    if (g_store_syncs != c0 + 4)                 { test_fail(name, "another board's record was not synced"); return 1; }
+    t_rmtree(root);
+    test_pass(name);
+    return 0;
+}
+
 # Run every test in order, print the totals, and return 1 if any test failed.
 fn main(): i64 {
     alloc_init();
@@ -8617,6 +8665,7 @@ fn main(): i64 {
     t265_reply_refs();
     t266_cross_board_index();
     t267_art_csi();
+    t268_index_sync_only_when_written();
 
     syscall(1, 1, "------------------------------------------------------\n", 55);
     syscall(1, 1, "tests: ", 7);

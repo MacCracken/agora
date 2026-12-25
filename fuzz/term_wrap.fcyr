@@ -111,10 +111,10 @@ fn wrap_all(out, n, col0, hang, flags, width, cap): i64 {
     while (k > 0) {
         store8(g_chunk + cap, 0x5A);
         k = term_wrap_chunk(&st, g_chunk, cap);
-        if (k < 0) { syscall(60, 36); }
-        if (k > cap) { syscall(60, 36); }
-        if ((load8(g_chunk + cap) & 0xFF) != 0x5A) { syscall(60, 36); }
-        if (o + k > bound) { syscall(60, 30); }
+        if (k < 0) { sys_exit(36); }
+        if (k > cap) { sys_exit(36); }
+        if ((load8(g_chunk + cap) & 0xFF) != 0x5A) { sys_exit(36); }
+        if (o + k > bound) { sys_exit(30); }
         memcpy(out + o, g_chunk, k);
         o = o + k;
     }
@@ -216,7 +216,7 @@ fn check_rows(out, n, col0, width, raw_lf_rows): i64 {
             if (w > width) {
                 var ok = one_word(out, ls, e);
                 if (first == 1) { if (e == ls) { ok = 1; } }
-                if (ok == 0) { syscall(60, 34); }
+                if (ok == 0) { sys_exit(34); }
             }
             first = 0;
             ls = i + 1;
@@ -254,7 +254,7 @@ fn fail37(out, m, n, i, o): i64 {
         while (k < o + 12) { if (k < m) { fmt_int(load8(out + k) & 0xFF); syscall(1, 1, " ", 1); } k = k + 1; }
         syscall(1, 1, "\n", 1);
     }
-    syscall(60, 37);
+    sys_exit(37);
     return 0;
 }
 
@@ -339,24 +339,24 @@ while (iter < 6000) {
     # 32: chunk-size independence.
     var one = wrap_all(g_out2, n, col0, hang, flags, width, 1);
     var rc = wrap_all(g_out3, n, col0, hang, flags, width, 1 + below(600));
-    if (one != big) { syscall(60, 32); }
-    if (rc != big) { syscall(60, 32); }
-    if (memeq(g_out2, g_out1, big) == 0) { syscall(60, 32); }
-    if (memeq(g_out3, g_out1, big) == 0) { syscall(60, 32); }
+    if (one != big) { sys_exit(32); }
+    if (rc != big) { sys_exit(32); }
+    if (memeq(g_out2, g_out1, big) == 0) { sys_exit(32); }
+    if (memeq(g_out3, g_out1, big) == 0) { sys_exit(32); }
 
     # 31: nothing but whitespace dropped, nothing but CR LF + spaces added.
     var la = strip_ws(g_a, g_src, n);
     var lb = strip_ws(g_b, g_out1, big);
-    if (la != lb) { syscall(60, 31); }
-    if (memeq(g_a, g_b, la) == 0) { syscall(60, 31); }
+    if (la != lb) { sys_exit(31); }
+    if (memeq(g_a, g_b, la) == 0) { sys_exit(31); }
 
     # 35: escape sequences whole.
     var ca[8];
     var cb[8];
     var ea = esc_total(g_src, n, &ca);
     var eb = esc_total(g_out1, big, &cb);
-    if (ea != eb) { syscall(60, 35); }
-    if (load64(&ca) != load64(&cb)) { syscall(60, 35); }
+    if (ea != eb) { sys_exit(35); }
+    if (load64(&ca) != load64(&cb)) { sys_exit(35); }
 
     # 34: rows fit, or are one unbreakable word.
     check_rows(g_out1, big, col0, width, 0);
@@ -366,8 +366,8 @@ while (iter < 6000) {
 
     # 33: identity when nothing needs to wrap.
     var wide = wrap_all(g_out2, n, 0, hang, flags, 1000000, 1 + below(600));
-    if (wide != n) { syscall(60, 33); }
-    if (memeq(g_out2, g_src, n) == 0) { syscall(60, 33); }
+    if (wide != n) { sys_exit(33); }
+    if (memeq(g_out2, g_src, n) == 0) { sys_exit(33); }
 
     iter = iter + 1;
 }
@@ -375,4 +375,4 @@ while (iter < 6000) {
 syscall(1, 1, "term_wrap fuzz: 6000 texts, ", 28);
 fmt_int(bytes_in);
 syscall(1, 1, " bytes, each wrapped 4 ways — all invariants held\n", 52);
-syscall(60, 0);
+sys_exit(0);

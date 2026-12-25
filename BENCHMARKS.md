@@ -1,6 +1,6 @@
 # agora — Benchmarks
 
-> **Last Updated**: 2026-10-31 (1.13.2: § agnos — 1.13.2, the yielding sweep — `read` 49 → 276–415 KB/s under KVM, 1,021 under TCG. 1.13.1: § Serve-level — 1.13.1, `read` A/B'd against 1.13.0 — unchanged. 1.13.0: § Serve-level — 1.13.0, the closeout A/B against 1.12.4 — poll's sequential accepts about 23 % lower because the greeting now waits for the client's first answer; the bench declines the terminal type as it connects; everything else unchanged. 1.12.4: § agnos — 1.12.4, the first measurements of agora on an agnos kernel, A/B'd against 1.12.2's #48 drain and 1.12.3's Descent write. 1.12.2: § Toolchain — 1.12.2, cyrius 6.7.9 → 6.7.18 A/B'd against 1.12.1 — parser, wrap and serve level unchanged within noise, except fork PSS per child 72 → 77 KB, all toolchain (a larger data segment). 1.12.0: § Serve-level — 1.12.0, the closeout A/B against 1.11.1 — unchanged. 1.11.0: § Serve-level — 1.11.0, the readiness wait. 1.10.1: § Word wrap — `benches/bench_term.bcyr` and `read` / `list` end to end. 1.10.0: § Parser. 2026-10-12: 1.8.1 re-run, six runs, A/B'd same-day against the 1.8.0 tree: unchanged except `subneg_naws`, whose bench body changed — see §. Prior: 1.8.0 re-run on cyrius **6.7.9**, A/B against the 1.7.1 tree on cyrius 6.6.2 — within noise of each other) | **Host**: Linux x86_64 (workstation; benched on Cyrius 6.0.1 at the 0.9.2 baseline, 6.4.78 at 1.6.1, 6.5.33 at 1.6.7) | **Regen**: `cyrius bench benches/bench_telnet.bcyr`
+> **Last Updated**: 2026-12-24 (1.13.3: § Toolchain — 1.13.3, cyrius 6.7.18 → 6.7.24 against 1.13.2 — the parser and the wrap take 17–50 % less time, the server operations are unchanged or up to 20 % faster; § agnos — 1.13.3, the readiness wait — a key's echo 14 → 0.6 ms, `read` 979 → 1,644 KB/s. 1.13.2: § agnos — 1.13.2, the yielding sweep — `read` 49 → 276–415 KB/s under KVM, 1,021 under TCG. 1.13.1: § Serve-level — 1.13.1, `read` A/B'd against 1.13.0 — unchanged. 1.13.0: § Serve-level — 1.13.0, the closeout A/B against 1.12.4 — poll's sequential accepts about 23 % lower because the greeting now waits for the client's first answer; the bench declines the terminal type as it connects; everything else unchanged. 1.12.4: § agnos — 1.12.4, the first measurements of agora on an agnos kernel, A/B'd against 1.12.2's #48 drain and 1.12.3's Descent write. 1.12.2: § Toolchain — 1.12.2, cyrius 6.7.9 → 6.7.18 A/B'd against 1.12.1 — parser, wrap and serve level unchanged within noise, except fork PSS per child 72 → 77 KB, all toolchain (a larger data segment). 1.12.0: § Serve-level — 1.12.0, the closeout A/B against 1.11.1 — unchanged. 1.11.0: § Serve-level — 1.11.0, the readiness wait. 1.10.1: § Word wrap — `benches/bench_term.bcyr` and `read` / `list` end to end. 1.10.0: § Parser. 2026-10-12: 1.8.1 re-run, six runs, A/B'd same-day against the 1.8.0 tree: unchanged except `subneg_naws`, whose bench body changed — see §. Prior: 1.8.0 re-run on cyrius **6.7.9**, A/B against the 1.7.1 tree on cyrius 6.6.2 — within noise of each other) | **Host**: Linux x86_64 (workstation; benched on Cyrius 6.0.1 at the 0.9.2 baseline, 6.4.78 at 1.6.1, 6.5.33 at 1.6.7) | **Regen**: `cyrius bench benches/bench_telnet.bcyr`
 
 Top-level performance baseline for the agora telnet protocol layer. Numbers measured with `lib/bench.cyr`'s `bench_run_batch` (10 rounds × 10,000 iterations per measurement; per-iteration averages with min/max bracketing). Each `work_*` function in [`benches/bench_telnet.bcyr`](benches/bench_telnet.bcyr) resets only the parser fields it touches between iterations — the `TelnetState` itself is allocated once outside the timed region.
 
@@ -109,6 +109,47 @@ Without NAWS, `send_wrapped` takes `send_text`'s path: the same bytes at the sam
 `write(2)`, so a 300-post `list` went from **16.1 ms to 4.3 ms** wall (median of 40), with or without NAWS.
 Under poll the sends only fill the queue: ~23.2 ms either way, inside one 20 ms sweep.
 
+## Toolchain — 1.13.3 (cyrius 6.7.18 → 6.7.24, darshana 1.7.0 → 1.8.1)
+
+1.13.3 against 1.13.2 built on its own 6.7.18 pin and `lib/`. The machine was busy with other work throughout (a load
+average of 40–60 on 16 cores), so the absolute figures are well above the quiet-machine ones in § 1.12.2. The two
+builds took turns, operation by operation where that was possible, and the ratios are what to read.
+
+**Parser and word wrap** (`bench_telnet.bcyr` · `bench_term.bcyr`, ten alternating rounds):
+
+| Benchmark | 1.13.2, min · median | 1.13.3, min · median | Ratio of medians |
+|---|---:|---:|---:|
+| `plain_byte` | 16 · 20 ns | 9 · 11 ns | 0.56 |
+| `iac_untracked` | 124 · 134 ns | 80 · 111 ns | 0.83 |
+| `iac_tracked_agree` | 146 · 155 ns | 93 · 106 ns | 0.68 |
+| `subneg_naws` | 215 · 237 ns | 133 · 145 ns | 0.61 |
+| `announce_salvo` | 294 · 334 ns | 189 · 226 ns | 0.68 |
+| `term/frame_fits_80` | 7.0 · 8.0 µs | 3.7 · 4.3 µs | 0.54 |
+| `term/frame_wrap_40` | 8.4 · 9.2 µs | 5.5 · 5.8 µs | 0.63 |
+| `term/body4k_fits_80` | 46 · 55 µs | 25 · 28 µs | 0.50 |
+| `term/body4k_wrap_40` | 104 · 111 µs | 62 · 66 µs | 0.60 |
+
+**Serve level**: both servers up at once on one store (2,000 one-KB posts, 200 of them replies to post 1; 300 users)
+in memory, one client on each, the operations strictly alternating. Accepts are connect, greeting to the first
+prompt, close.
+
+| Operation (samples per build) | fork: 1.13.2 → 1.13.3, median ms | poll: 1.13.2 → 1.13.3, median ms |
+|---|---:|---:|
+| accept (1,500) | 1.36 → 1.20 | 0.27 → 0.24 |
+| `read 1`, 200 replies (300) | 3.33 → 2.67 | 2.52 → 2.25 |
+| `read 2`, no replies (800) | 0.288 → 0.276 | 0.175 → 0.167 |
+| `list` (60) | 67.0 → 65.6 | 28.9 → 26.0 |
+| `login` of an unknown handle (800) | 0.284 → 0.284 | 0.132 → 0.129 |
+| `help` (800) | 0.326 → 0.331 | 0.129 → 0.123 |
+| 200 world transactions, one writer (30) | 21.0 → 18.3 | — |
+
+Memory per idle session (`serve-bench.py memory`, nine runs per build): poll 12.7 → 12.6 KB; fork PSS 71–75 → 63–67 KB,
+which gives back 1.12.2's step up (72 → 77) with the data segment that caused it.
+
+**First start on an empty store**, start to first accepted connection, poll model: 14–35 ms (median 18) → 6–9 ms (median
+7), 20 starts each. With 1 GB just written to the machine's disk by another program: **2.6–3.4 s → 3–9 ms**, four starts
+each. The index builds no longer call `sync(2)` when they wrote nothing.
+
 ## Toolchain — 1.12.2 (cyrius 6.7.9 → 6.7.18, darshana 1.3.0 → 1.7.0)
 
 A toolchain cut with no agora code change, A/B'd in one session against a `git archive` of 1.12.1 built on its
@@ -165,6 +206,30 @@ with the range in parentheses:
   The code segment, the heap and the stack are unchanged. Poll mode does not see it: its sessions share one
   process.
 
+## agnos — 1.13.3 (the sweep waits on readiness)
+
+agnos 1.58.2 in QEMU under KVM (`-smp 1`, 512 MB, the image `scripts/agnos-smoke.py` builds). Two guests side by side,
+one with each build, one client on each, the operations strictly alternating. The machine was busy as above, but
+these guests ran at normal priority and were hardly kept from a CPU:
+
+| Operation (samples per build) | 1.13.2 (sleeps, or yields while moving) | 1.13.3 (`epoll_wait`) |
+|---|---:|---:|
+| a key's echo, median · 90th percentile · worst (300) | 14.2 · 28.7 · 32.2 ms | **0.58 · 1.60 · 6.3 ms** |
+| `board`, a 55-byte answer, median · best (300) | 28.8 · 12.9 ms | **0.58 · 0.30 ms** |
+| `read 1` (61 KB), median · best (300) | 979 · 1,992 KB/s | **1,644 · 3,518 KB/s** |
+| 4 × `read 1` (245 KB), median · best (150) | 1,431 · 2,451 KB/s | **1,747 · 3,200 KB/s** |
+| a bystander's worst echo while another client dials an endpoint that never answers (one harness run each) | **8,024 ms** | 21 ms |
+| a bystander's worst echo while a client reads nothing (one harness run each) | 35 ms | 12 ms |
+
+- **Interactive use changes most.** 1.13.2's sweep answered a key at the end of its sleep; now the key ends the wait.
+- **The bulk rate rises too**: `read 1` was faster in 280 of the 300 pairs. Both builds still send one segment per
+  ACK, so the rate follows the round trip (roadmap § Blocked, the send window).
+- An idle guest used 1% of a CPU with either build.
+- **The rates depend on the host.** The same guests at `nice 10` on this loaded machine read at 68–2,034 KB/s, and
+  either build let a bystander wait for up to 3 s while a non-reader's buffers filled: a command that prints more than the
+  queue holds waits for the peer inside its own turn (up to 250 ms a send), and every ACK then waited for a CPU. The
+  harness reports how long QEMU was kept from one.
+
 ## agnos — 1.13.2 (the sweep yields while output moves)
 
 `scripts/agnos-smoke.py`, agnos 1.57.14 in QEMU, the same harness and the same measurements as § agnos — 1.12.4.
@@ -181,7 +246,8 @@ The 1.13.1 figures are a run of the 1.13.1 binaries earlier the same session.
 The blocking #48 send of 1.12.2 moved the same `read` at 2,680 KB/s under KVM, and held a bystander 23.8 s. What
 is left between 1.13.2 and that is the kernel's: one segment in flight, and a ring-3 wake per segment where #48's
 in-kernel wait is woken by the ACK itself. Filed with agnos
-(`docs/development/issues/2026-10-31-tcp-send-keeps-one-segment-in-flight.md`).
+(`docs/development/issues/archived/2026-10-31-tcp-send-keeps-one-segment-in-flight.md`; agnos 1.57.17 has answered
+the second half, § agnos — 1.13.3).
 
 ## agnos — 1.12.4 (the poll send path on a real kernel)
 
@@ -394,7 +460,7 @@ then and 0.2 ms now (smoke 37). `bench_telnet.bcyr` and `bench_term.bcyr` are un
   `.complete` vouches for the index. Before, every `login` read every user's `handle` file and a miss —
   the attacker's choice — could never stop early: linear, ~5.7 µs per user. "First start" is
   start-to-listening on a store that predates the index (the one-time build, in a child process: one
-  claim per user, then one `sync()`); later starts check `.complete` and nothing else. The start figures
+  claim per user, then one `sync()`, which 1.13.3 skips when there was no claim); later starts check `.complete` and nothing else. The start figures
   include the bench's fixed 0.2 s settle and 50 ms connect polling.
 - Allocator gate, same release: a poll server on a 300-post, 300-user store grew **0 KB** across 3,000
   pipelined `login`s, 300 `list`s and 2,000 `read`s (VmRSS and VmData before and after).
